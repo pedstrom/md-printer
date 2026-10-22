@@ -67,6 +67,10 @@ The paid iPhone/iPad app is available on [the public product page](https://apps.
 
 Compare the listing's device support and OS requirements with the implementation, review outstanding device-acceptance items, and inspect the exact unpushed commit range for premature claims, placeholders, and private machine state. Keep the mobile license with covered mobile code in every newly published commit. Preserve all previously public MIT history and grants. See the dated [iPad validation record](../docs/ipad-validation.md) and [iOS 1.1 handoff](../docs/ios-1.1-release.md) for that release's evidence and remaining physical-device acceptance.
 
+### Public examples and publication review
+
+Use newly authored synthetic examples or intentionally selected public material with clear reuse rights. Keep diagnostic inputs separate from distributable fixtures, screenshots, and project notes. The [Public Content Standards](../AGENTS.md#public-content-standards) apply to source, documentation, agent instructions, skills, Git history, publication text, and packaged artifacts. Review the complete outgoing history and actual assets before a public push or release; secret scanning alone does not establish that content is suitable for publication.
+
 ### Mac release packaging
 
 To create the signed and Apple-notarized ZIP archive used for GitHub releases, first store notarization credentials in the login Keychain and identify the Developer ID Application certificate:

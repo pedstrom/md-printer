@@ -1,5 +1,11 @@
 # Product Development Log
 
+## 2026-10-22 — Public example and publication standards
+
+- Define repository-wide provenance standards for synthetic examples and intentionally selected public material. Apply them consistently to fixtures, screenshots, documentation, agent instructions, skills, project notes, Git history, and distributable artifacts.
+- Add content review at fixture creation and staging, plus complete outgoing-history and artifact review before public pushes and releases. Require correction of affected unpushed history and revalidation of affected release assets; retain only generic review outcomes in tracked notes.
+- Validation: all three skill validators and policy-reference checks pass. Independent scenario review confirms coverage of transient history and screenshot metadata; executable behavior is unchanged.
+
 ## 2026-10-22 — Caption grouping and version 1.5.6 preparation
 
 - Move an image row with its following caption when the image alone fits but keeping the complete figure would require more than the 15% discretionary reduction. Require the figure and its own first-row header to fit the original fresh-page height, preserving the bounded retry rule after header corrections.

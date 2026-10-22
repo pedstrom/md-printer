@@ -10,6 +10,14 @@ These instructions apply to the whole repository.
 - Favor small, coherent changes with clear commits. Do not leave meaningful completed work uncommitted.
 - Update `docs/product-development-log.md` for meaningful product, architecture, rendering, testing, or workflow changes.
 
+## Public Content Standards
+
+- Treat the repository and its publication surfaces as public. Never include non-public source material or identifying details in code, tests, fixtures, comments, documentation, agent instructions, skills, product logs, commit/tag messages, issues, pull requests, release notes, screenshots, or packaged assets.
+- Create examples from scratch with synthetic text, labels, data, and images, or use intentionally selected public material with clear reuse rights. Inputs provided for local diagnosis are not permission to redistribute their contents. Renaming, paraphrasing, or redacting an original does not establish that it is suitable for publication.
+- Reproduce behavior with the minimum non-identifying layout properties needed, such as image proportions, text lengths, wrapping, and table shape. Exclude non-public names, acronyms, terminology, filenames, URLs, excerpts, images, and operational metadata. If suitability is uncertain, use a new synthetic substitute.
+- Keep non-public inputs and detailed review findings outside Git and public channels. Tracked validation notes should describe software behavior and synthetic coverage without original identifiers or source narratives. Apply this standard to the policy and skill text itself.
+- Before any public push or publication, review the complete outgoing history against the intended remote baseline, including every commit's patch and message, and inspect the actual artifacts to be shared. A clean final tree or a passing secret scan is insufficient. Remove unsuitable content from every affected unpushed commit, recheck the range, and revalidate affected release assets before publishing.
+
 ## Architecture
 
 - Use Swift, SwiftUI, AppKit, TextKit, CoreGraphics, PDFKit, SwiftPM, and XCTest.

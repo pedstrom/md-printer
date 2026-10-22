@@ -33,6 +33,7 @@ Use this skill for product or implementation work in this repository.
 
 ## Testing Expectations
 
+- Follow the [Public Content Standards](../../../AGENTS.md#public-content-standards) when constructing fixtures. Author synthetic prose, labels, and images from scratch; preserve only the non-identifying geometry and layout conditions needed to reproduce behavior. Keep original diagnostic inputs outside Git and omit their identifiers from test names, comments, and validation notes.
 - Every changed production behavior gets a deterministic XCTest.
 - Maintain 95% or better line coverage across testable production Swift.
 - Lock down page size, multi-page flow, searchable text, table flow, image scaling/placeholders, link annotations, initial preview fit, one-page keyboard navigation, and print-to-PDF placement fidelity with PDFKit integration tests.
