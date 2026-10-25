@@ -3,6 +3,18 @@ import Combine
 import PDFKit
 
 @MainActor
+private final class SidebarBackgroundView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        // Resolve against this window, including after automatic appearance changes.
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        }
+    }
+}
+
+@MainActor
 private final class ThumbnailSplitView: NSSplitView {
     var hidesDivider = false {
         didSet {
@@ -89,7 +101,7 @@ public final class PDFPreviewContainerView: NSView, NSSplitViewDelegate, PDFThum
     let previewView: BufferedPDFPreviewView
     let thumbnailView: PDFThumbnailView
     private let splitView = ThumbnailSplitView()
-    private let sidebarView = NSView()
+    private let sidebarView = SidebarBackgroundView()
     private weak var sidebarController: PDFSidebarController?
     private var sidebarIsShown = false
     private var storedSidebarWidth = defaultSidebarWidth
@@ -162,7 +174,6 @@ public final class PDFPreviewContainerView: NSView, NSSplitViewDelegate, PDFThum
         splitView.frame = bounds
 
         sidebarView.wantsLayer = true
-        sidebarView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         thumbnailView.autoresizingMask = [.width, .height]
         thumbnailView.maximumNumberOfColumns = 1
         layoutSidebar()

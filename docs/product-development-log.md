@@ -1,5 +1,11 @@
 # Product Development Log
 
+## 2026-10-25 — Keep sidebar colors in sync with appearance
+
+- Resolve the sidebar's layer background using its window's effective appearance whenever AppKit redraws the layer. Keep the Pages and Changes surfaces readable after automatic light/dark transitions and live document refreshes.
+- Add a native-window regression covering repeated appearance changes, comparison refreshes, mode switches, and hiding/reopening the sidebar. Preserve the selected change and passage across appearance-only updates. The regression reproduces the fixed-color failure before the correction.
+- Validation: all 30 focused tests and the complete 646-test Mac gate pass with 96.44% testable production line coverage, performance checks, and universal app/Quick Look validation. Inspect the real app with a synthetic comparison in light and dark appearances, then confirm live source refresh updates the list and passage while keeping both sidebars readable.
+
 ## 2026-10-22 — Public example and publication standards
 
 - Define repository-wide provenance standards for synthetic examples and intentionally selected public material. Apply them consistently to fixtures, screenshots, documentation, agent instructions, skills, project notes, Git history, and distributable artifacts.

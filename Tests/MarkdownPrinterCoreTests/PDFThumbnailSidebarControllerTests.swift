@@ -160,6 +160,66 @@ final class PDFThumbnailSidebarControllerTests: XCTestCase {
         XCTAssertTrue(container.thumbnailView.pdfView?.document === second.document)
     }
 
+    func testSidebarAppearanceTracksWindowAcrossComparisonRefreshesAndModeChanges() throws {
+        let container = PDFPreviewContainerView(frame: NSRect(x: 0, y: 0, width: 900, height: 800))
+        let window = NSWindow(contentRect: container.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = container
+        defer { container.prepareForDismantling(); window.contentView = nil }
+        let sidebar = try XCTUnwrap(container.thumbnailView.superview)
+        let changes = try XCTUnwrap(sidebar.subviews.compactMap { $0 as? RevisionChangesView }.first)
+        let baseline = MarkdownDocument(title: "Garden notes", markdown: "# Garden notes\n\nWater the seedlings.\n\nKeep the empty trays.")
+        let original = OriginalDocumentSnapshot(document: baseline)
+
+        func refresh(_ revision: UInt64) {
+            let current = MarkdownDocument(title: "Garden notes", markdown: "# Garden notes\n\nWater the seedlings every \(revision) days.")
+            let rendered = MarkdownRenderer().render(document: current, original: baseline)
+            container.updateReview(RenderedDocumentSnapshot(document: current, renderedText: rendered.text,
+                pdfData: Data(), pageSetup: .letter, footers: ResolvedFooterConfiguration(), revision: revision,
+                reviewItems: rendered.reviewItems, baseline: original))
+        }
+
+        func assertBackground(_ appearance: NSAppearance.Name, file: StaticString = #filePath, line: UInt = #line) throws {
+            window.appearance = try XCTUnwrap(NSAppearance(named: appearance))
+            container.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            sidebar.layer?.displayIfNeeded()
+            let actual = try XCTUnwrap(sidebar.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.deviceRGB) })
+            var expected: NSColor!
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                expected = NSColor.windowBackgroundColor.usingColorSpace(.deviceRGB)
+            }
+            XCTAssertEqual(actual.redComponent, expected.redComponent, accuracy: 0.001, file: file, line: line)
+            XCTAssertEqual(actual.greenComponent, expected.greenComponent, accuracy: 0.001, file: file, line: line)
+            XCTAssertEqual(actual.blueComponent, expected.blueComponent, accuracy: 0.001, file: file, line: line)
+            XCTAssertEqual(actual.alphaComponent, 1, accuracy: 0.001, file: file, line: line)
+        }
+
+        container.setThumbnailSidebarVisible(true)
+        try assertBackground(.aqua)
+        refresh(1)
+        container.setSidebarMode(.changes)
+        try assertBackground(.darkAqua)
+        let selectedID = container.reviewController.state.selectedID
+        let passage = changes.detailText.string
+        try assertBackground(.aqua)
+        XCTAssertEqual(container.reviewController.state.selectedID, selectedID)
+        XCTAssertEqual(changes.detailText.string, passage)
+        try assertBackground(.darkAqua)
+        refresh(2)
+        XCTAssertTrue(changes.detailText.string.contains("every 2 days"))
+        try assertBackground(.darkAqua)
+        container.setSidebarMode(.pages)
+        try assertBackground(.aqua)
+        container.setThumbnailSidebarVisible(false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        container.setThumbnailSidebarVisible(true)
+        container.setSidebarMode(.changes)
+        try assertBackground(.darkAqua)
+        refresh(3)
+        XCTAssertTrue(changes.detailText.string.contains("every 3 days"))
+        try assertBackground(.aqua)
+    }
+
     func testSplitPositionIsClampedToSidebarRange() throws {
         let container = PDFPreviewContainerView()
         let splitView = NSSplitView()
