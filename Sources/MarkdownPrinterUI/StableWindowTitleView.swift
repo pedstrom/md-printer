@@ -38,6 +38,7 @@ final class StableWindowTitleHostView: NSView {
     private weak var observedWindow: NSWindow?
     private var titleObservation: NSKeyValueObservation?
     private var isApplyingTitle = false
+    private var isTitleUpdateScheduled = false
 
     deinit {
         titleObservation?.invalidate()
@@ -45,7 +46,7 @@ final class StableWindowTitleHostView: NSView {
 
     func updateTitle(_ title: String) {
         desiredTitle = title
-        enforceTitle()
+        scheduleTitleUpdate()
     }
 
     override func viewDidMoveToWindow() {
@@ -55,7 +56,7 @@ final class StableWindowTitleHostView: NSView {
 
     private func observeCurrentWindow() {
         guard observedWindow !== window else {
-            enforceTitle()
+            scheduleTitleUpdate()
             return
         }
         titleObservation?.invalidate()
@@ -64,10 +65,27 @@ final class StableWindowTitleHostView: NSView {
         guard let window else { return }
         titleObservation = window.observe(\.title, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                self?.enforceTitle()
+                self?.scheduleTitleUpdate()
             }
         }
-        enforceTitle()
+        scheduleTitleUpdate()
+    }
+
+    private func scheduleTitleUpdate() {
+        guard !isApplyingTitle, !isTitleUpdateScheduled,
+              !desiredTitle.isEmpty, let window, window.title != desiredTitle
+        else { return }
+        isTitleUpdateScheduled = true
+        // Never rewrite AppKit's title from inside its KVO setter or while a
+        // native title-path menu is tracking. Apply the latest heading once
+        // the normal event loop resumes, coalescing intervening changes.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isTitleUpdateScheduled = false
+                self.enforceTitle()
+            }
+        }
     }
 
     private func enforceTitle() {

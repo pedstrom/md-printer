@@ -72,9 +72,11 @@ final class ApplicationLifecycleDelegateTests: XCTestCase {
         mainMenu.addItem(helpItem)
 
         delegate.configureHelpMenu(in: mainMenu)
+        let configuredItems = helpMenu.items
         delegate.configureHelpMenu(in: mainMenu)
         helpMenu.update()
 
+        XCTAssertEqual(helpMenu.items, configuredItems)
         XCTAssertEqual(
             helpMenu.items.map(\.title),
             ["Support", "Markdown Printer Help", "Keyboard Shortcuts", "Release Notes"]
@@ -459,6 +461,49 @@ final class ApplicationLifecycleDelegateTests: XCTestCase {
         DispatchQueue.main.async { queuedUpdates.fulfill() }
         await fulfillment(of: [queuedUpdates], timeout: 2)
         XCTAssertTrue(newItem.isHidden)
+    }
+
+    func testNativePathAndContextMenuTrackingDoesNotReconfigureMainMenu() {
+        let delegate = ApplicationLifecycleDelegate()
+        let application = NSApplication.shared
+        let previousMainMenu = application.mainMenu
+        let mainMenu = NSMenu()
+        let fileMenu = NSMenu(title: "File")
+        let fileItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
+        fileItem.submenu = fileMenu
+        mainMenu.addItem(fileItem)
+        let generatedNew = NSMenuItem(title: "New", action: nil, keyEquivalent: "")
+        let newSubmenu = NSMenu(title: "New")
+        newSubmenu.addItem(withTitle: "New Document", action: nil, keyEquivalent: "")
+        generatedNew.submenu = newSubmenu
+        fileMenu.addItem(generatedNew)
+        application.mainMenu = mainMenu
+        defer { application.mainMenu = previousMainMenu }
+
+        // Native document path menus and preview context menus are unrelated to
+        // the application menu bar, even if their visible titles happen to match.
+        for menu in [NSMenu(title: "Document Path"), NSMenu(title: "File"), newSubmenu] {
+            delegate.menuDidBeginTracking(
+                Notification(name: NSMenu.didBeginTrackingNotification, object: menu)
+            )
+            XCTAssertFalse(generatedNew.isHidden)
+            XCTAssertEqual(fileMenu.items, [generatedNew])
+        }
+        delegate.menuDidBeginTracking(
+            Notification(name: NSMenu.didBeginTrackingNotification, object: NSObject())
+        )
+        XCTAssertFalse(generatedNew.isHidden)
+
+        delegate.menuDidBeginTracking(
+            Notification(name: NSMenu.didBeginTrackingNotification, object: fileMenu)
+        )
+        XCTAssertTrue(generatedNew.isHidden)
+
+        generatedNew.isHidden = false
+        delegate.menuDidBeginTracking(
+            Notification(name: NSMenu.didBeginTrackingNotification, object: mainMenu)
+        )
+        XCTAssertTrue(generatedNew.isHidden)
     }
 
     func testReopenLastSessionItemAppearsAfterOpenRecentAndTracksAvailability() throws {

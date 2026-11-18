@@ -6,6 +6,8 @@ import XCTest
 
 @MainActor
 final class GitRevisionPickerTests: XCTestCase {
+    private var mouseEventNumber = 0
+    private var mouseEventTimestamp: TimeInterval = 0
     private let sourceURL = URL(fileURLWithPath: "/private/tmp/Git picker current.md")
 
     func testLoadingSelectionAndSuccessfulComparison() async throws {
@@ -550,7 +552,7 @@ final class GitRevisionPickerTests: XCTestCase {
             })
             let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
                                   styleMask: [.titled], backing: .buffered, defer: false)
-            let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 440),
+            let sheet = RevisionMouseTestWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 440),
                                  styleMask: [.titled], backing: .buffered, defer: false)
             parent.isReleasedWhenClosed = false
             sheet.isReleasedWhenClosed = false
@@ -659,15 +661,29 @@ final class GitRevisionPickerTests: XCTestCase {
 
     private func clickRevision(row: Int, x: CGFloat, count: Int, table: NSTableView, sheet: NSWindow) throws {
         let location = table.convert(NSPoint(x: x, y: table.rect(ofRow: row).midY), to: nil)
-        let timestamp = ProcessInfo.processInfo.systemUptime
+        // Give AppKit a consistent event stream, including a release it can
+        // consume during NSTableView's synchronous mouse tracking.
+        let timestamp = max(ProcessInfo.processInfo.systemUptime, mouseEventTimestamp + 0.01)
+        mouseEventTimestamp = timestamp + 0.01
+        mouseEventNumber += 2
         let down = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: location,
             modifierFlags: [], timestamp: timestamp, windowNumber: sheet.windowNumber, context: nil,
-            eventNumber: 0, clickCount: count, pressure: 1))
+            eventNumber: mouseEventNumber - 1, clickCount: count, pressure: 1))
         let up = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: location,
             modifierFlags: [], timestamp: timestamp + 0.01, windowNumber: sheet.windowNumber, context: nil,
-            eventNumber: 1, clickCount: count, pressure: 0))
-        sheet.sendEvent(down)
-        sheet.sendEvent(up)
+            eventNumber: mouseEventNumber, clickCount: count, pressure: 0))
+        NSApp.postEvent(up, atStart: true)
+        NSApp.postEvent(down, atStart: true)
+        // Dequeue through NSApplication to establish currentEvent before
+        // dispatching, just as the application's native event loop does.
+        let queuedDown = try XCTUnwrap(NSApp.nextEvent(matching: .leftMouseDown,
+            until: .distantPast, inMode: .default, dequeue: true))
+        NSApp.sendEvent(queuedDown)
+        if let queuedUp = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false),
+           queuedUp.eventNumber == up.eventNumber, queuedUp.windowNumber == up.windowNumber {
+            _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+            NSApp.sendEvent(queuedUp)
+        }
     }
 
     private func service(revisions: [GitDocumentRevision]? = nil) -> PickerTestService {
@@ -712,6 +728,13 @@ final class GitRevisionPickerTests: XCTestCase {
         let name = "GitRevisionPickerTests." + UUID().uuidString
         return (UserDefaults(suiteName: name)!, name)
     }
+}
+
+@MainActor
+private final class RevisionMouseTestWindow: NSWindow {
+    // The command-line test runner has no foreground application window.
+    // Model focus while retaining native window hit testing and table actions.
+    override var isKeyWindow: Bool { true }
 }
 
 private enum PickerTestError: LocalizedError {

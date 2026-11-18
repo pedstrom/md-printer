@@ -1,5 +1,13 @@
 # Product Development Log
 
+## 2026-11-18 — Avoid title-path menu interference
+
+- Coalesce heading-title updates on the default main run loop instead of rewriting the native window title inside its change notification or during menu tracking. Preserve the represented source URL and use the latest heading after tracking ends.
+- Ignore document-path, context, and nested-menu tracking notifications when configuring the application menu bar. Keep correctly configured Help menu items intact across application updates while retaining repairs after native menu regeneration.
+- Add native-window and menu regressions for deferred title notifications, event-tracking modes, rapid heading changes, window reattachment, observer cleanup, stable Help items, and unrelated menus. Confirm the new regressions fail against the original behavior.
+- Repair the existing Git-picker mouse fixture with a deterministic key window, increasing event numbers/timestamps, and AppKit event-queue dispatch. Keep native hit testing, row selection, double-click comparison, and disabled-state assertions intact while making releases available to native tracking.
+- Validation: all 48 focused title/menu/Git-picker tests and the complete 652-test Mac gate pass with 96.49% testable production line coverage, performance checks, and universal app/Quick Look validation. Live title-path menu acceptance remains unverified.
+
 ## 2026-10-25 — Keep sidebar colors in sync with appearance
 
 - Resolve the sidebar's layer background using its window's effective appearance whenever AppKit redraws the layer. Keep the Pages and Changes surfaces readable after automatic light/dark transitions and live document refreshes.

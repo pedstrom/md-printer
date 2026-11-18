@@ -128,6 +128,28 @@ public final class ApplicationLifecycleDelegate: NSObject, NSApplicationDelegate
             Self.helpShortcutsIdentifier,
             Self.releaseNotesIdentifier
         ]
+        let expectedTitles = ["Markdown Printer Help", "Keyboard Shortcuts", AboutPanel.releaseNotesLinkText]
+        let expectedActions = [
+            #selector(showMarkdownPrinterHelp(_:)),
+            #selector(showKeyboardShortcuts(_:)),
+            #selector(showReleaseNotes(_:))
+        ]
+        let existingHelpItems = helpMenu.items.filter { item in
+            item.action == generatedHelpSelector
+                || item.identifier.map(managedIdentifiers.contains) == true
+        }
+        // Keep native menu item identities stable during application updates and
+        // menu tracking. SwiftUI may regenerate the Help menu between updates.
+        if existingHelpItems.count == managedIdentifiers.count,
+           existingHelpItems.enumerated().allSatisfy({ index, item in
+               item.identifier == managedIdentifiers[index]
+                   && item.title == expectedTitles[index]
+                   && item.action == expectedActions[index]
+                   && item.target === self
+                   && item.keyEquivalent.isEmpty
+           }) {
+            return
+        }
         let replacementIndex = helpMenu.items.firstIndex(where: { item in
             item.action == generatedHelpSelector
                 || item.identifier.map(managedIdentifiers.contains) == true
@@ -294,9 +316,15 @@ public final class ApplicationLifecycleDelegate: NSObject, NSApplicationDelegate
         configureFileMenu(in: NSApp.mainMenu)
     }
 
-    @objc private func menuDidBeginTracking(_ notification: Notification) {
-        guard notification.object is NSMenu else { return }
-        configureFileMenu(in: NSApp.mainMenu)
+    @objc package func menuDidBeginTracking(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu,
+              let mainMenu = NSApp.mainMenu,
+              menu === mainMenu
+                || menu === Self.fileMenu(in: mainMenu)
+                || menu === Self.editMenu(in: mainMenu)
+                || menu === Self.helpMenu(in: mainMenu)
+        else { return }
+        configureFileMenu(in: mainMenu)
     }
 
     private static func fileMenu(in mainMenu: NSMenu?) -> NSMenu? {
