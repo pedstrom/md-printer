@@ -1,5 +1,12 @@
 # Product Development Log
 
+## 2026-11-19 — Refresh embedded images in open Mac documents
+
+- Rebuild the preview and exports when a referenced local image appears, changes, or disappears, including images in nested folders and images replaced at the same path.
+- Show each successfully downloaded HTTPS image as it becomes available. Keep downloads for images still referenced after a Markdown edit, and include arrivals in the latest preview request without resetting the page setup, comparison, or an unrelated error.
+- Cover nested image creation, in-place writes, atomic replacement, removal, and monitoring restart. Use controlled downloads to verify that a slow image leaves successful siblings visible and that an edit keeps a retained image request.
+- Pass 53 focused tests and the full 660-test Mac gate with 96.51% testable production line coverage, performance checks, and universal app and Quick Look validation. Confirm an atomic image replacement in the native preview without editing or reopening the Markdown, and inspect both showcase PDF pages.
+
 ## 2026-11-19 — Preserve preview requests during manual image downloads
 
 - Include newly cached images that the requested document still references when finishing a pending preview. Keep the requested source and page setup, and limit download errors to the preview request that initiated the download.

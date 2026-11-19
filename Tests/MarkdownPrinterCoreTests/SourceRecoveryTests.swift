@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import PDFKit
 import XCTest
 @testable import MarkdownPrinterCore
 @testable import MarkdownPrinterUI
@@ -154,6 +155,58 @@ final class SourceRecoveryTests: XCTestCase {
         XCTAssertFalse(session.isSourceUnavailable)
     }
 
+    func testEmbeddedImageRefreshesWhenANestedFileAppearsChangesOrDisappears() async throws {
+        let url = try makeSource(markdown: "# Field Notes\n\n![Diagram](Assets/Detail.png)")
+        let directory = url.deletingLastPathComponent().appendingPathComponent("Assets")
+        let imageURL = directory.appendingPathComponent("Detail.png")
+        let session = DocumentSession()
+        try await session.applyAsync(MarkdownDocument.load(from: url))
+        session.startMonitoringSourceChanges()
+        defer { session.stopMonitoringSourceChanges() }
+        let document = try XCTUnwrap(session.document)
+        XCTAssertTrue(session.renderedText.string.contains("[Image: Diagram]"))
+
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try makeImage(width: 30).write(to: imageURL, options: .atomic)
+        await waitUntil { self.imageWidth(in: session) == 30 }
+        let firstPDF = try session.pdfData()
+        XCTAssertFalse(try XCTUnwrap(PDFDocument(data: firstPDF)?.string).contains("[Image: Diagram]"))
+
+        // Rewrite the existing inode, then replace it atomically.
+        try makeImage(width: 50).write(to: imageURL)
+        await waitUntil { self.imageWidth(in: session) == 50 }
+        XCTAssertNotEqual(try session.pdfData(), firstPDF)
+        try makeImage(width: 70).write(to: imageURL, options: .atomic)
+        await waitUntil { self.imageWidth(in: session) == 70 }
+
+        try FileManager.default.removeItem(at: imageURL)
+        await waitUntil { session.renderedText.string.contains("[Image: Diagram]") }
+        XCTAssertTrue(try XCTUnwrap(PDFDocument(data: session.pdfData())?.string).contains("[Image: Diagram]"))
+        XCTAssertEqual(session.document, document)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testEmbeddedImageMonitoringCatchesUpAfterRestartAndPreservesComparison() async throws {
+        let url = try makeSource(markdown: "# Field Notes\n\n<img src=\"Detail.png\" alt=\"Diagram\">")
+        let imageURL = url.deletingLastPathComponent().appendingPathComponent("Detail.png")
+        try makeImage(width: 30).write(to: imageURL, options: .atomic)
+        let (session, _) = try makeSession(url: url)
+        defer { session.stopMonitoringSourceChanges() }
+        let original = OriginalDocumentSnapshot(document: MarkdownDocument(title: "Original", markdown: "# Original"))
+        try await session.setOriginalSnapshot(original)
+        XCTAssertEqual(imageWidth(in: session), 30)
+
+        session.stopMonitoringSourceChanges()
+        let revision = session.renderedSnapshot?.revision
+        try makeImage(width: 50).write(to: imageURL, options: .atomic)
+        XCTAssertEqual(session.renderedSnapshot?.revision, revision)
+        XCTAssertEqual(imageWidth(in: session), 30)
+        session.startMonitoringSourceChanges()
+        await waitUntil { self.imageWidth(in: session) == 50 }
+        XCTAssertEqual(session.renderedSnapshot?.baseline?.document, original.document)
+        XCTAssertEqual(session.activePageSetup, .letter)
+    }
+
     func testRenameToTemporarilyUnavailableLocationRecoversAutomatically() async throws {
         let url = try makeSource()
         let (session, monitor) = try makeSession(url: url)
@@ -201,6 +254,27 @@ final class SourceRecoveryTests: XCTestCase {
         let url = directory.appendingPathComponent("Source.md")
         try Data(markdown.utf8).write(to: url)
         return url
+    }
+
+    private func makeImage(width: Int) throws -> Data {
+        let image = NSImage(size: NSSize(width: width, height: 20))
+        image.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSBezierPath(rect: NSRect(origin: .zero, size: image.size)).fill()
+        image.unlockFocus()
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    private func imageWidth(in session: DocumentSession) -> CGFloat? {
+        let text = session.renderedText
+        var width: CGFloat?
+        text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+            guard let attachment = value as? NSTextAttachment, attachment.image != nil else { return }
+            width = attachment.bounds.width
+            stop.pointee = true
+        }
+        return width
     }
 
     private func makeSession(url: URL, grace: TimeInterval = 0.03) throws -> (DocumentSession, RecoverySourceMonitor) {

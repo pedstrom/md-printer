@@ -9,6 +9,7 @@ public final class MarkdownRenderer {
     private let tracksRevisions: Bool
     private let imageReferencesOnly: Bool
     private let unavailableImageAttachment: ((String, CGFloat) -> NSTextAttachment)?
+    package var willLoadLocalImage: ((URL) -> Void)?
 
     public init(
         configuration: RendererConfiguration = RendererConfiguration(),
@@ -37,6 +38,7 @@ public final class MarkdownRenderer {
         guard let original else { return RevisionRenderedText(text: render(document: document), decorations: RevisionDecorations()) }
         let currentRenderer = MarkdownRenderer(configuration: configuration, remoteImageCache: remoteImageCache,
                                                unavailableImageAttachment: unavailableImageAttachment, tracksRevisions: true)
+        currentRenderer.willLoadLocalImage = willLoadLocalImage
         let originalRenderer = MarkdownRenderer(configuration: configuration, tracksRevisions: true, imageReferencesOnly: true)
         return RevisionFormatter.format(current: currentRenderer.render(document: document),
                                         original: originalRenderer.render(document: original))
@@ -609,6 +611,7 @@ public final class MarkdownRenderer {
         let resolvedURL = remoteURL == nil
             ? imageURL(source: source, baseURL: baseURL)
             : remoteImageCache?.cachedFileURL(for: source)
+        if remoteURL == nil, let resolvedURL { willLoadLocalImage?(resolvedURL) }
         guard let url = resolvedURL,
               let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else {
             if let unavailableImageAttachment {

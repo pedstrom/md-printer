@@ -33,7 +33,8 @@ final class ImagePreferencesTests: XCTestCase {
         """))
         let revision = try XCTUnwrap(session.renderedSnapshot?.revision)
         await waitUntil {
-            !session.isPreparingDocument && session.renderedSnapshot!.revision > revision
+            session.downloadingRemoteImageSources.isEmpty
+                && !session.isPreparingDocument && session.renderedSnapshot!.revision > revision
         }
         let sources = await fixture.downloader.requestedSources()
         XCTAssertEqual(Set(sources), ["https://example.com/one.png", "https://example.com/two.png"])
@@ -51,6 +52,60 @@ final class ImagePreferencesTests: XCTestCase {
         let saved = fixture.directory.appendingPathComponent("images.pdf")
         try session.savePDF(to: saved)
         XCTAssertEqual(try Data(contentsOf: saved), session.renderedPDFData)
+    }
+
+    func testAutomaticDownloadRefreshesBeforeOtherImagesFinish() async throws {
+        let fixture = try ImageFixture(blocked: true)
+        defer { fixture.cleanUp() }
+        let session = fixture.session()
+        let fast = "https://example.com/fast.png"
+        let slow = "https://example.com/slow.png"
+        try session.apply(MarkdownDocument(title: "Images", markdown: """
+        ![First](\(fast))
+
+        ![Second](\(slow))
+        """))
+        await waitUntil { await fixture.downloader.requestedSources().count == 2 }
+        let notice = NSError(domain: "ImagePreferencesTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Current preview notice."])
+        session.report(error: notice)
+
+        await fixture.downloader.release(fast)
+        await waitUntil { !session.renderedText.string.contains("download: First") }
+        XCTAssertTrue(session.renderedText.string.contains("download: Second"))
+        XCTAssertEqual(session.downloadingRemoteImageSources, [slow])
+        XCTAssertEqual(session.errorMessage, notice.localizedDescription)
+        let pdf = try XCTUnwrap(PDFDocument(data: session.pdfData()))
+        XCTAssertFalse(try XCTUnwrap(pdf.string).contains("download: First"))
+
+        await fixture.downloader.releaseAll()
+        await waitUntil { !session.renderedText.string.contains("click to download") }
+    }
+
+    func testAutomaticDownloadKeepsInFlightImageAcrossMarkdownEdit() async throws {
+        let fixture = try ImageFixture(blocked: true)
+        defer { fixture.cleanUp() }
+        let session = fixture.session()
+        let retained = "https://example.com/retained.png"
+        let added = "https://example.com/added.png"
+        try session.apply(MarkdownDocument(title: "Initial", markdown: "![Shared](\(retained))"))
+        await waitUntil { await fixture.downloader.requestedSources() == [retained] }
+
+        let updated = MarkdownDocument(title: "Updated", markdown: """
+        # Updated
+
+        ![Shared](\(retained))
+
+        ![New](\(added))
+        """)
+        try await session.applyAsync(updated)
+        await waitUntil { await fixture.downloader.requestedSources().contains(added) }
+        await fixture.downloader.releaseAll()
+        await waitUntil { !session.renderedText.string.contains("click to download") }
+
+        let sources = await fixture.downloader.requestedSources()
+        XCTAssertEqual(sources, [retained, added])
+        XCTAssertEqual(session.document, updated)
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
     }
 
     func testOffKeepsManualDownloadsAndEnablingUpdatesAllOpenDocuments() async throws {
@@ -91,7 +146,10 @@ final class ImagePreferencesTests: XCTestCase {
         ![Success](https://example.com/success.png)
         """))
         let revision = session.renderedSnapshot!.revision
-        await waitUntil { !session.isPreparingDocument && session.renderedSnapshot!.revision > revision }
+        await waitUntil {
+            session.downloadingRemoteImageSources.isEmpty
+                && !session.isPreparingDocument && session.renderedSnapshot!.revision > revision
+        }
         XCTAssertEqual(session.uncachedRemoteImageSources, [failed])
         XCTAssertTrue(session.renderedText.string.contains("click to download"))
         XCTAssertNil(session.errorMessage)
@@ -326,7 +384,7 @@ private actor ControlledImageDownloader: RemoteImageDownloading {
     let failingSources: Set<String>
     var blocked: Bool
     private var sources: [String] = []
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var finished = 0
 
     init(cache: RemoteImageCache, png: Data, failingSources: Set<String>, blocked: Bool) {
@@ -339,15 +397,19 @@ private actor ControlledImageDownloader: RemoteImageDownloading {
     func download(source: String) async throws -> URL {
         sources.append(source)
         defer { finished += 1 }
-        if blocked { await withCheckedContinuation { waiters.append($0) } }
+        if blocked { await withCheckedContinuation { waiters[source, default: []].append($0) } }
         try Task.checkCancellation()
         if failingSources.contains(source) { throw RemoteImageDownloadError.httpStatus(404) }
         return try cache.store(png, for: source)
     }
 
+    func release(_ source: String) {
+        waiters.removeValue(forKey: source)?.forEach { $0.resume() }
+    }
+
     func releaseAll() {
         blocked = false
-        waiters.forEach { $0.resume() }
+        waiters.values.joined().forEach { $0.resume() }
         waiters.removeAll()
     }
 

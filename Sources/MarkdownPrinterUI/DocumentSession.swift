@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import MarkdownPrinterCore
 
@@ -24,11 +25,9 @@ public final class DocumentSession: ObservableObject {
     private var preferenceObservation: AnyCancellable?
     private let imagePreferences: ImagePreferences?
     private var imagePreferenceObservation: AnyCancellable?
-    private var automaticImageTask: Task<Void, Never>?
-    private var automaticImageGeneration: UInt64 = 0
+    private var automaticImageTasks: [String: Task<Void, Never>] = [:]
     private var automaticImageDocument: MarkdownDocument?
     private var attemptedAutomaticImageSources = Set<String>()
-    private var automaticDownloadingSources = Set<String>()
     private let sourceMonitorFactory: (URL, @escaping () -> Void) -> SourceChangeMonitoring
     private let remoteImageDownloader: any RemoteImageDownloading
     private var sourceMonitor: SourceChangeMonitoring?
@@ -37,11 +36,13 @@ public final class DocumentSession: ObservableObject {
     private var monitoredSourceURL: URL?
     private var sourceUnavailableSince: TimeInterval?
     private var pendingSourceRetry: DispatchWorkItem?
+    private var renderedLocalImages: [URL: LocalImageFileVersion] = [:]
+    private var localImageMonitor: Task<Void, Never>?
     private let sourceRecoveryGraceInterval: TimeInterval
     private var requestedDocument: MarkdownDocument?
     private var requestedPageSetup: DocumentPageSetup?
     private var requestedExplicitPageSetup: Bool?
-    private var needsRemoteImageRefresh = false
+    private var needsImageRefresh = false
     private var committedOriginalSnapshot: OriginalDocumentSnapshot?
     private var nextOriginalRevision: UInt64 = 0
     private var nextRenderRevision: UInt64 = 0
@@ -328,26 +329,26 @@ public final class DocumentSession: ObservableObject {
             configuration: nextConfiguration,
             pageSetup: pageSetup
         )
-        let revision = nextRenderer.render(document: document, original: originalSnapshot?.document)
-        let nextRenderedText = revision.text
+        let prepared = prepareDocumentText(document, original: originalSnapshot?.document, renderer: nextRenderer)
         let footers = footers ?? pagePreferences?.resolvedFooters(for: document, original: originalSnapshot?.document)
             ?? ResolvedFooterConfiguration()
-        let nextPDF = try nextExporter.render(from: nextRenderedText, footers: footers, decorations: revision.decorations, reviewItems: revision.reviewItems)
+        let nextPDF = try nextExporter.render(from: prepared.value, footers: footers, decorations: prepared.decorations, reviewItems: prepared.reviewItems)
         nextRenderRevision &+= 1
         renderer = nextRenderer
         exporter = nextExporter
         activePageSetup = pageSetup
         if let explicit { hasExplicitPageSetup = explicit }
+        renderedLocalImages = prepared.localImages
         renderedSnapshot = RenderedDocumentSnapshot(
             document: document,
-            renderedText: nextRenderedText,
+            renderedText: prepared.value,
             pdfData: nextPDF.data,
             sectionDestinations: nextPDF.sectionDestinations,
             pageSetup: pageSetup,
             footers: footers,
             revision: nextRenderRevision,
-            decorations: revision.decorations,
-            reviewItems: revision.reviewItems, reviewDestinations: nextPDF.reviewDestinations, baseline: originalSnapshot
+            decorations: prepared.decorations,
+            reviewItems: prepared.reviewItems, reviewDestinations: nextPDF.reviewDestinations, baseline: originalSnapshot
         )
         committedOriginalSnapshot = originalSnapshot
         if clearsError { errorMessage = nil }
@@ -359,7 +360,8 @@ public final class DocumentSession: ObservableObject {
         document: MarkdownDocument,
         pageSetup: DocumentPageSetup,
         explicit: Bool? = nil,
-        footers: ResolvedFooterConfiguration? = nil
+        footers: ResolvedFooterConfiguration? = nil,
+        clearsError: Bool = true
     ) async throws {
         requestedDocument = document
         let explicit = explicit ?? requestedExplicitPageSetup
@@ -388,7 +390,7 @@ public final class DocumentSession: ObservableObject {
         var preparedText: PreparedAttributedText
         var pdf: PDFRenderResult
         while true {
-            needsRemoteImageRefresh = false
+            needsImageRefresh = false
             do {
                 preparedText = try await Task.detached(priority: .userInitiated) {
                     try Task.checkCancellation()
@@ -396,7 +398,7 @@ public final class DocumentSession: ObservableObject {
                 }.value
                 try Task.checkCancellation()
                 guard preparationRevision == nextPreparationRevision else { return }
-                if needsRemoteImageRefresh { continue }
+                if needsImageRefresh { continue }
 
                 pdf = try await PDFExporter(
                     configuration: nextConfiguration,
@@ -409,7 +411,7 @@ public final class DocumentSession: ObservableObject {
                 throw error
             }
             guard preparationRevision == nextPreparationRevision else { return }
-            if !needsRemoteImageRefresh { break }
+            if !needsImageRefresh { break }
         }
 
         nextRenderRevision &+= 1
@@ -420,6 +422,7 @@ public final class DocumentSession: ObservableObject {
         exporter = PDFExporter(configuration: nextConfiguration, pageSetup: pageSetup)
         activePageSetup = pageSetup
         if let explicit { hasExplicitPageSetup = explicit }
+        renderedLocalImages = preparedText.localImages
         renderedSnapshot = RenderedDocumentSnapshot(
             document: document,
             renderedText: preparedText.value,
@@ -432,7 +435,7 @@ public final class DocumentSession: ObservableObject {
             reviewItems: preparedText.reviewItems, reviewDestinations: pdf.reviewDestinations, baseline: original
         )
         committedOriginalSnapshot = original
-        errorMessage = nil
+        if clearsError { errorMessage = nil }
         documentSourceDidCommit()
         scheduleAutomaticImageDownloads()
     }
@@ -488,6 +491,7 @@ public final class DocumentSession: ObservableObject {
         sourceMonitorLifetime = SourceMonitorLifetime(monitor: monitor)
         monitor.start()
         reloadSourceIfChanged()
+        updateLocalImageMonitoring()
     }
 
     public func stopMonitoringSourceChanges() {
@@ -497,6 +501,8 @@ public final class DocumentSession: ObservableObject {
         sourceMonitorLifetime = nil
         sourceMonitor = nil
         monitoredSourceURL = nil
+        localImageMonitor?.cancel()
+        localImageMonitor = nil
         clearSourceRecovery()
     }
 
@@ -530,6 +536,7 @@ public final class DocumentSession: ObservableObject {
 
     private func documentSourceDidCommit() {
         DocumentOriginalCoordinator.shared.updateRegistration(self, for: document?.sourceURL)
+        updateLocalImageMonitoring()
         guard sourceMonitor?.isMonitoring == true else {
             clearSourceRecovery()
             if sourceMonitoringRequested { startMonitoringSourceChanges() }
@@ -546,6 +553,30 @@ public final class DocumentSession: ObservableObject {
         } else {
             monitoredSourceURL = sourceURL
         }
+    }
+
+    private func updateLocalImageMonitoring() {
+        guard sourceMonitor?.isMonitoring == true, !renderedLocalImages.isEmpty else {
+            localImageMonitor?.cancel()
+            localImageMonitor = nil
+            return
+        }
+        guard localImageMonitor == nil else { return }
+        localImageMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200))
+                guard !Task.isCancelled, let self else { return }
+                await self.refreshLocalImagesIfChanged()
+            }
+        }
+    }
+
+    private func refreshLocalImagesIfChanged() async {
+        guard !isPreparingDocument, !isSourceUnavailable, let snapshot = renderedSnapshot,
+              renderedLocalImages.contains(where: { LocalImageFileVersion(url: $0.key) != $0.value })
+        else { return }
+        try? await rebuildAsync(document: snapshot.document, pageSetup: snapshot.pageSetup,
+                                footers: snapshot.footers, clearsError: false)
     }
 
     private func scheduleSourceRecovery() {
@@ -608,27 +639,27 @@ public final class DocumentSession: ObservableObject {
                 } else {
                     self?.cancelAutomaticImageDownloads()
                     self?.automaticImageDocument = nil
+                    self?.attemptedAutomaticImageSources.removeAll()
                 }
             }
     }
 
-    private func cancelAutomaticImageDownloads() {
-        automaticImageGeneration &+= 1
-        automaticImageTask?.cancel()
-        automaticImageTask = nil
-        downloadingRemoteImageSources.subtract(automaticDownloadingSources)
-        automaticDownloadingSources.removeAll()
-        attemptedAutomaticImageSources.removeAll()
+    private func cancelAutomaticImageDownloads(except retainedSources: Set<String> = []) {
+        let canceledSources = automaticImageTasks.keys.filter { !retainedSources.contains($0) }
+        for source in canceledSources {
+            automaticImageTasks.removeValue(forKey: source)?.cancel()
+        }
+        downloadingRemoteImageSources.subtract(canceledSources)
     }
 
     private func scheduleAutomaticImageDownloads(enabled: Bool? = nil) {
         guard enabled ?? imagePreferences?.automaticallyDownloadRemoteImages == true,
               let document else { return }
         if automaticImageDocument != document {
-            cancelAutomaticImageDownloads()
+            cancelAutomaticImageDownloads(except: Set(remoteImageReferences.map(\.source)))
+            attemptedAutomaticImageSources = Set(automaticImageTasks.keys)
             automaticImageDocument = document
         }
-        guard automaticImageTask == nil else { return }
         let sources = uncachedRemoteImageSources.filter {
             RemoteImageReference.remoteURL(from: $0)?.scheme?.lowercased() == "https"
                 && !downloadingRemoteImageSources.contains($0)
@@ -636,38 +667,32 @@ public final class DocumentSession: ObservableObject {
         }
         guard !sources.isEmpty else { return }
         attemptedAutomaticImageSources.formUnion(sources)
-        automaticDownloadingSources = Set(sources)
         downloadingRemoteImageSources.formUnion(sources)
-        let generation = automaticImageGeneration
         let downloader = remoteImageDownloader
-        automaticImageTask = Task { [weak self] in
-            let downloaded = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
-                for source in sources {
-                    group.addTask {
-                        do {
-                            try Task.checkCancellation()
-                            _ = try await downloader.download(source: source)
-                            return true
-                        } catch { return false }
-                    }
+        for source in sources {
+            automaticImageTasks[source] = Task { [weak self] in
+                let downloaded: Bool
+                do {
+                    try Task.checkCancellation()
+                    _ = try await downloader.download(source: source)
+                    downloaded = true
+                } catch {
+                    downloaded = false
                 }
-                var downloaded = false
-                for await success in group { downloaded = downloaded || success }
-                return downloaded
-            }
-            guard !Task.isCancelled, let self,
-                  generation == self.automaticImageGeneration else { return }
-            self.automaticImageTask = nil
-            self.downloadingRemoteImageSources.subtract(sources)
-            self.automaticDownloadingSources.removeAll()
-            guard downloaded else { return }
-            do {
-                try await self.rebuildAsync(
-                    document: self.requestedDocument ?? document,
-                    pageSetup: self.requestedPageSetup ?? self.activePageSetup
-                )
-            } catch {
-                // Keep the last preview and retryable placeholders on failure.
+                guard !Task.isCancelled, let self else { return }
+                self.automaticImageTasks[source] = nil
+                self.downloadingRemoteImageSources.remove(source)
+                guard downloaded, let document = self.documentReferencingDownloadedImages([source]) else { return }
+                if self.isPreparingDocument {
+                    self.needsImageRefresh = true
+                } else {
+                    try? await self.rebuildAsync(
+                        document: document,
+                        pageSetup: self.activePageSetup,
+                        footers: self.renderedSnapshot?.footers,
+                        clearsError: false
+                    )
+                }
             }
         }
     }
@@ -713,13 +738,18 @@ public final class DocumentSession: ObservableObject {
         return nextPreparationRevision
     }
 
-    private func refreshManuallyDownloadedImages(_ sources: Set<String>, reportsError: Bool) {
+    private func documentReferencingDownloadedImages(_ sources: Set<String>) -> MarkdownDocument? {
         guard !sources.isEmpty,
               let document = isPreparingDocument ? requestedDocument : document,
-              RemoteImageCatalog.references(in: document).contains(where: { sources.contains($0.source) }) else { return }
+              RemoteImageCatalog.references(in: document).contains(where: { sources.contains($0.source) }) else { return nil }
+        return document
+    }
+
+    private func refreshManuallyDownloadedImages(_ sources: Set<String>, reportsError: Bool) {
+        guard let document = documentReferencingDownloadedImages(sources) else { return }
         if isPreparingDocument {
             // Let the pending request reread the cache under its own generation.
-            needsRemoteImageRefresh = true
+            needsImageRefresh = true
         } else {
             do {
                 try renderPreview(document: document, pageSetup: activePageSetup, clearsError: false)
@@ -821,15 +851,49 @@ private struct DocumentAttributedTextJob: @unchecked Sendable {
             configuration: configuration,
             remoteImageCache: remoteImageCache
         )
-        let revision = renderer.render(document: document, original: original)
-        return PreparedAttributedText(value: revision.text, decorations: revision.decorations, reviewItems: revision.reviewItems)
+        return prepareDocumentText(document, original: original, renderer: renderer)
     }
+}
+
+private func prepareDocumentText(
+    _ document: MarkdownDocument, original: MarkdownDocument?, renderer: MarkdownRenderer
+) -> PreparedAttributedText {
+    var localImages: [URL: LocalImageFileVersion] = [:]
+    renderer.willLoadLocalImage = { url in
+        // Sample before reading so a file changed during rendering will be picked up on the next check.
+        if localImages[url] == nil { localImages[url] = LocalImageFileVersion(url: url) }
+    }
+    defer { renderer.willLoadLocalImage = nil }
+    let revision = renderer.render(document: document, original: original)
+    return PreparedAttributedText(value: revision.text, decorations: revision.decorations,
+                                  reviewItems: revision.reviewItems, localImages: localImages)
 }
 
 private struct PreparedAttributedText: @unchecked Sendable {
     let value: NSAttributedString
     let decorations: RevisionDecorations
     let reviewItems: [RevisionReviewItem]
+    let localImages: [URL: LocalImageFileVersion]
+}
+
+private struct LocalImageFileVersion: Equatable {
+    private let info: stat?
+
+    init(url: URL) {
+        var info = stat()
+        self.info = stat(url.path, &info) == 0 ? info : nil
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard let left = lhs.info, let right = rhs.info else {
+            return lhs.info == nil && rhs.info == nil
+        }
+        return left.st_dev == right.st_dev && left.st_ino == right.st_ino && left.st_size == right.st_size
+            && left.st_mtimespec.tv_sec == right.st_mtimespec.tv_sec
+            && left.st_mtimespec.tv_nsec == right.st_mtimespec.tv_nsec
+            && left.st_ctimespec.tv_sec == right.st_ctimespec.tv_sec
+            && left.st_ctimespec.tv_nsec == right.st_ctimespec.tv_nsec
+    }
 }
 
 private final class SourceMonitorLifetime {
