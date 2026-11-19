@@ -1,5 +1,11 @@
 # Product Development Log
 
+## 2026-11-19 — Preserve preview requests during manual image downloads
+
+- Include newly cached images that the requested document still references when finishing a pending preview. Keep the requested source and page setup, and limit download errors to the preview request that initiated the download.
+- Add suspended-download regressions for an explicit page setup, an asynchronous source reload with mixed results, a removed image, and an error from a replaced document.
+- Validation: 41 focused tests and all 656 macOS tests pass with 96.52% testable production line coverage. The universal app and Quick Look bundle checks pass. The earlier 1 MB PDF timing failure does not recur in three matched release runs per revision. Every baseline and patched run finishes within the existing six-second budget.
+
 ## 2026-11-18 — Avoid title-path menu interference
 
 - Coalesce heading-title updates on the default main run loop instead of rewriting the native window title inside its change notification or during menu tracking. Preserve the represented source URL and use the latest heading after tracking ends.

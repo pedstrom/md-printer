@@ -41,6 +41,7 @@ public final class DocumentSession: ObservableObject {
     private var requestedDocument: MarkdownDocument?
     private var requestedPageSetup: DocumentPageSetup?
     private var requestedExplicitPageSetup: Bool?
+    private var needsRemoteImageRefresh = false
     private var committedOriginalSnapshot: OriginalDocumentSnapshot?
     private var nextOriginalRevision: UInt64 = 0
     private var nextRenderRevision: UInt64 = 0
@@ -308,6 +309,16 @@ public final class DocumentSession: ObservableObject {
         requestedExplicitPageSetup = nil
         nextPreparationRevision &+= 1
         isPreparingDocument = false
+        try renderPreview(document: document, pageSetup: pageSetup, explicit: explicit, footers: footers, clearsError: clearsError)
+    }
+
+    private func renderPreview(
+        document: MarkdownDocument,
+        pageSetup: DocumentPageSetup,
+        explicit: Bool? = nil,
+        footers: ResolvedFooterConfiguration? = nil,
+        clearsError: Bool
+    ) throws {
         let nextConfiguration = baseRendererConfiguration.applying(pageSetup)
         let nextRenderer = MarkdownRenderer(
             configuration: nextConfiguration,
@@ -374,34 +385,32 @@ public final class DocumentSession: ObservableObject {
             remoteImageCache: remoteImageCache,
             original: original?.document
         )
-        let preparedText: PreparedAttributedText
-        do {
-            preparedText = try await Task.detached(priority: .userInitiated) {
+        var preparedText: PreparedAttributedText
+        var pdf: PDFRenderResult
+        while true {
+            needsRemoteImageRefresh = false
+            do {
+                preparedText = try await Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    return job.run()
+                }.value
                 try Task.checkCancellation()
-                return job.run()
-            }.value
-            try Task.checkCancellation()
-        } catch {
-            if error is CancellationError { throw error }
+                guard preparationRevision == nextPreparationRevision else { return }
+                if needsRemoteImageRefresh { continue }
+
+                pdf = try await PDFExporter(
+                    configuration: nextConfiguration,
+                    pageSetup: pageSetup
+                ).renderAsync(from: preparedText.value, footers: resolvedFooters, decorations: preparedText.decorations, reviewItems: preparedText.reviewItems)
+                try Task.checkCancellation()
+            } catch {
+                if error is CancellationError { throw error }
+                guard preparationRevision == nextPreparationRevision else { return }
+                throw error
+            }
             guard preparationRevision == nextPreparationRevision else { return }
-            throw error
+            if !needsRemoteImageRefresh { break }
         }
-        let renderedText = preparedText.value
-        let revision = preparedText.decorations
-        guard preparationRevision == nextPreparationRevision else { return }
-        let pdf: PDFRenderResult
-        do {
-            pdf = try await PDFExporter(
-                configuration: nextConfiguration,
-                pageSetup: pageSetup
-            ).renderAsync(from: renderedText, footers: resolvedFooters, decorations: revision, reviewItems: preparedText.reviewItems)
-            try Task.checkCancellation()
-        } catch {
-            if error is CancellationError { throw error }
-            guard preparationRevision == nextPreparationRevision else { return }
-            throw error
-        }
-        guard preparationRevision == nextPreparationRevision else { return }
 
         nextRenderRevision &+= 1
         renderer = MarkdownRenderer(
@@ -413,13 +422,13 @@ public final class DocumentSession: ObservableObject {
         if let explicit { hasExplicitPageSetup = explicit }
         renderedSnapshot = RenderedDocumentSnapshot(
             document: document,
-            renderedText: renderedText,
+            renderedText: preparedText.value,
             pdfData: pdf.data,
             sectionDestinations: pdf.sectionDestinations,
             pageSetup: pageSetup,
             footers: resolvedFooters,
             revision: nextRenderRevision,
-            decorations: revision,
+            decorations: preparedText.decorations,
             reviewItems: preparedText.reviewItems, reviewDestinations: pdf.reviewDestinations, baseline: original
         )
         committedOriginalSnapshot = original
@@ -573,18 +582,20 @@ public final class DocumentSession: ObservableObject {
               !downloadingRemoteImageSources.contains(source) else {
             return
         }
+        let errorRevision = manualDownloadErrorRevision
         errorMessage = nil
         downloadingRemoteImageSources.insert(source)
         defer { downloadingRemoteImageSources.remove(source) }
         do {
             _ = try await remoteImageDownloader.download(source: source)
-            guard let document else { return }
-            try rebuild(document: document, pageSetup: activePageSetup)
-        } catch is CancellationError {
-            return
         } catch {
-            errorMessage = error.localizedDescription
+            if !(error is CancellationError), !Task.isCancelled, errorRevision == nextPreparationRevision {
+                errorMessage = error.localizedDescription
+            }
+            return
         }
+        guard !Task.isCancelled else { return }
+        refreshManuallyDownloadedImages([source], reportsError: errorRevision == nextPreparationRevision)
     }
 
     private func observeImagePreferences() {
@@ -666,37 +677,55 @@ public final class DocumentSession: ObservableObject {
             !downloadingRemoteImageSources.contains($0)
         }
         guard !sources.isEmpty else { return }
+        let errorRevision = manualDownloadErrorRevision
         errorMessage = nil
         downloadingRemoteImageSources.formUnion(sources)
         let downloader = remoteImageDownloader
-        let failures = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+        let downloaded = await withTaskGroup(of: String?.self, returning: Set<String>.self) { group in
             for source in sources {
                 group.addTask {
                     do {
                         _ = try await downloader.download(source: source)
-                        return false
+                        return source
                     } catch {
-                        return true
+                        return nil
                     }
                 }
             }
-            var failures = 0
-            for await failed in group where failed { failures += 1 }
-            return failures
+            var downloaded = Set<String>()
+            for await case let source? in group { downloaded.insert(source) }
+            return downloaded
         }
         downloadingRemoteImageSources.subtract(sources)
-        if failures < sources.count, let document {
-            do {
-                try rebuild(document: document, pageSetup: activePageSetup)
-            } catch {
-                errorMessage = error.localizedDescription
-                return
-            }
-        }
-        if failures > 0 {
+        guard !Task.isCancelled else { return }
+        let reportsError = errorRevision == nextPreparationRevision
+        let failures = sources.count - downloaded.count
+        if reportsError, failures > 0 {
             errorMessage = failures == 1
                 ? "One remote image could not be downloaded."
                 : "\(failures) remote images could not be downloaded."
+        }
+        refreshManuallyDownloadedImages(downloaded, reportsError: reportsError)
+    }
+
+    private var manualDownloadErrorRevision: UInt64? {
+        guard !isPreparingDocument || requestedDocument == document else { return nil }
+        return nextPreparationRevision
+    }
+
+    private func refreshManuallyDownloadedImages(_ sources: Set<String>, reportsError: Bool) {
+        guard !sources.isEmpty,
+              let document = isPreparingDocument ? requestedDocument : document,
+              RemoteImageCatalog.references(in: document).contains(where: { sources.contains($0.source) }) else { return }
+        if isPreparingDocument {
+            // Let the pending request reread the cache under its own generation.
+            needsRemoteImageRefresh = true
+        } else {
+            do {
+                try renderPreview(document: document, pageSetup: activePageSetup, clearsError: false)
+            } catch {
+                if reportsError { errorMessage = error.localizedDescription }
+            }
         }
     }
 

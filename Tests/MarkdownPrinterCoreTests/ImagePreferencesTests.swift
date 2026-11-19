@@ -157,6 +157,115 @@ final class ImagePreferencesTests: XCTestCase {
         XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
     }
 
+    func testManualDownloadKeepsPendingExplicitPageSetup() async throws {
+        let fixture = try ImageFixture(blocked: true)
+        defer { fixture.cleanUp() }
+        fixture.preferences.automaticallyDownloadRemoteImages = false
+        let session = fixture.session()
+        let source = "https://example.com/single.png"
+        try session.apply(MarkdownDocument(
+            title: "Image Preview",
+            markdown: "![Sample](\(source))\n\n" + String(repeating: "A sample paragraph with **bold text**.\n\n", count: 250)
+        ))
+        let download = Task { await session.downloadRemoteImage(source: source) }
+        await waitUntil { await fixture.downloader.requestedSources() == [source] }
+
+        let landscape = DocumentPageSetup(paperName: "na-letter", paperSize: CGSize(width: 612, height: 792), orientation: .landscape, scale: 1)
+        let preview = Task { try await session.applyExplicitPageSetupAsync(landscape) }
+        while !session.isPreparingDocument { await Task.yield() }
+        XCTAssertEqual(session.activePageSetup, .letter)
+        await fixture.downloader.releaseAll()
+        await download.value
+        try await preview.value
+
+        XCTAssertTrue(session.hasExplicitPageSetup)
+        XCTAssertEqual(session.activePageSetup, landscape)
+        let pdf = try XCTUnwrap(PDFDocument(data: session.pdfData()))
+        XCTAssertEqual(pdf.page(at: 0)?.bounds(for: .mediaBox).size, CGSize(width: 792, height: 612))
+        XCTAssertFalse(session.renderedText.string.contains("click to download"))
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+    }
+
+    func testManualBulkDownloadRefreshesPendingSourceAndIgnoresOldFailure() async throws {
+        let source = "https://example.com/success.png"
+        let failed = "https://example.com/failure.png"
+        let fixture = try ImageFixture(failingSources: [failed], blocked: true)
+        defer { fixture.cleanUp() }
+        fixture.preferences.automaticallyDownloadRemoteImages = false
+        let session = fixture.session()
+        let sourceURL = fixture.directory.appendingPathComponent("example.md")
+        let initial = MarkdownDocument(sourceURL: sourceURL, title: "Initial", markdown: "![Sample](\(source))\n\n![Removed](\(failed))")
+        try session.apply(initial)
+        let download = Task { await session.downloadAllRemoteImages() }
+        await waitUntil { await fixture.downloader.requestedSources().count == 2 }
+
+        let updated = MarkdownDocument(
+            sourceURL: sourceURL,
+            title: "Updated",
+            markdown: "# Updated\n\n![Sample](\(source))\n\n" + String(repeating: "A revised paragraph with **bold text**.\n\n", count: 250)
+        )
+        let preview = Task { try await session.synchronizeAsync(with: updated) }
+        while !session.isPreparingDocument { await Task.yield() }
+        XCTAssertEqual(session.title, "Initial")
+        await fixture.downloader.releaseAll()
+        await download.value
+        let synchronized = try await preview.value
+
+        XCTAssertTrue(synchronized)
+        XCTAssertEqual(session.title, "Updated")
+        let pdf = try XCTUnwrap(PDFDocument(data: session.pdfData()))
+        XCTAssertTrue(try XCTUnwrap(pdf.string).contains("Updated"))
+        XCTAssertFalse(session.renderedText.string.contains("click to download"))
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testStaleManualDownloadFailureLeavesReplacementPreviewAndErrorIntact() async throws {
+        let source = "https://example.com/failure.png"
+        let fixture = try ImageFixture(failingSources: [source], blocked: true)
+        defer { fixture.cleanUp() }
+        fixture.preferences.automaticallyDownloadRemoteImages = false
+        let session = fixture.session()
+        try session.apply(MarkdownDocument(title: "Initial", markdown: "![Failure](\(source))"))
+        let download = Task { await session.downloadRemoteImage(source: source) }
+        await waitUntil { await fixture.downloader.requestedSources() == [source] }
+
+        try session.apply(MarkdownDocument(title: "Replacement", markdown: "The next document."))
+        let replacementError = NSError(domain: "ImagePreferencesTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Current preview notice."])
+        session.report(error: replacementError)
+        let replacementRevision = session.renderedSnapshot?.revision
+        await fixture.downloader.releaseAll()
+        await download.value
+
+        XCTAssertEqual(session.renderedSnapshot?.revision, replacementRevision)
+        XCTAssertEqual(session.errorMessage, replacementError.localizedDescription)
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+    }
+
+    func testManualBulkDownloadDoesNotRefreshForAnImageRemovedFromTheSource() async throws {
+        let source = "https://example.com/removed.png"
+        let failed = "https://example.com/failure.png"
+        let fixture = try ImageFixture(failingSources: [failed], blocked: true)
+        defer { fixture.cleanUp() }
+        fixture.preferences.automaticallyDownloadRemoteImages = false
+        let session = fixture.session()
+        let sourceURL = fixture.directory.appendingPathComponent("example.md")
+        try session.apply(MarkdownDocument(sourceURL: sourceURL, title: "Sample", markdown: "![Removed](\(source))\n\n![Keep](\(failed))"))
+        let download = Task { await session.downloadAllRemoteImages() }
+        await waitUntil { await fixture.downloader.requestedSources().count == 2 }
+
+        try await session.applyAsync(MarkdownDocument(sourceURL: sourceURL, title: "Sample", markdown: "![Keep](\(failed))"))
+        let updatedRevision = session.renderedSnapshot?.revision
+        await fixture.downloader.releaseAll()
+        await download.value
+
+        XCTAssertNotNil(fixture.cache.cachedFileURL(for: source))
+        XCTAssertEqual(session.renderedSnapshot?.revision, updatedRevision)
+        XCTAssertEqual(session.uncachedRemoteImageSources, [failed])
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+        XCTAssertNil(session.errorMessage)
+    }
+
     private func waitUntil(
         file: StaticString = #filePath,
         line: UInt = #line,
