@@ -56,7 +56,9 @@ Apple's per-file cloud badges and download progress remain the source of truth f
 
 When a Markdown link points to another local file, the app may ask once for access to the containing folder. The permission is stored only on the device and can be removed by deleting the app.
 
-Secure remote images referenced by an open document load automatically. If an image is unavailable, its readable placeholder remains and can be tapped to retry. Downloaded images stay in Markdown Printer's disposable app cache; the app never writes them beside the Markdown file. iOS may remove cached copies when it needs space.
+Secure remote images load automatically by default and appear as they finish. To turn this off, tap the information button in the document browser and change **Automatically download remote images** under **Images**. Tap an image placeholder to download or retry it manually. Downloaded images stay in Markdown Printer's disposable app cache; the app never writes them beside the Markdown file. iOS may remove cached copies when it needs space.
+
+While a document is open in the foreground, Markdown Printer refreshes the Markdown and referenced local images when they change. If the source briefly disappears, the last opened version stays readable while the app retries.
 
 ## Get help
 

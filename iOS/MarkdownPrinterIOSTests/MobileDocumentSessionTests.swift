@@ -313,6 +313,218 @@ final class MobileDocumentSessionTests: XCTestCase {
         XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
     }
 
+    func testTransientSourceLossKeepsPresentationAndRetriesWithoutAlert() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("sample.md")
+        try Data("# Original".utf8).write(to: source)
+        let session = MobileDocumentSession()
+        await session.load(url: source)
+        let initialRevision = session.documentRevision
+
+        try FileManager.default.removeItem(at: source)
+        await session.refreshIfChanged()
+        XCTAssertTrue(session.sourceTemporarilyUnavailable)
+        XCTAssertEqual(session.title, "Original")
+        XCTAssertEqual(session.documentRevision, initialRevision)
+        XCTAssertNil(session.errorMessage)
+        XCTAssertNil(session.permissionRequest)
+
+        try Data("# Recovered".utf8).write(to: source, options: .atomic)
+        await session.refreshIfChanged()
+        XCTAssertFalse(session.sourceTemporarilyUnavailable)
+        XCTAssertEqual(session.title, "Recovered")
+        XCTAssertEqual(session.documentRevision, initialRevision + 1)
+    }
+
+    func testNestedLocalImageAppearanceReplacementAndRemovalInvalidatePDFWithoutReload() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("sample.md")
+        let image = directory.appendingPathComponent("pictures/sample image.png")
+        try Data("""
+            # Image fixture
+
+            | Image | Label |
+            | --- | --- |
+            | ![Example](pictures/sample%20image.png) | Example |
+            """.utf8).write(to: source)
+        let png = try makePNG()
+        var pdfCalls = 0
+        let session = MobileDocumentSession(pdfProvider: { _ in
+            pdfCalls += 1
+            return Data("PDF \(pdfCalls)".utf8)
+        })
+        await session.load(url: source)
+        let documentRevision = session.documentRevision
+        _ = try await session.pdfData()
+
+        try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try png.write(to: image)
+        await session.refreshIfChanged()
+        XCTAssertEqual(session.remoteImageRevision, 1)
+        XCTAssertEqual(session.documentRevision, documentRevision)
+        XCTAssertEqual(session.pdfState, .idle)
+        _ = try await session.pdfData()
+        XCTAssertEqual(pdfCalls, 2)
+
+        try png.write(to: image, options: .atomic)
+        await session.refreshIfChanged()
+        XCTAssertEqual(session.remoteImageRevision, 2)
+        try FileManager.default.removeItem(at: image)
+        await session.refreshIfChanged()
+        XCTAssertEqual(session.remoteImageRevision, 3)
+        await session.refreshIfChanged()
+        XCTAssertEqual(session.remoteImageRevision, 3)
+        XCTAssertEqual(session.documentRevision, documentRevision)
+    }
+
+    func testRemoteImagesRefreshIndividuallyAndRetainRelevantInFlightWork() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = RemoteImageCache(directoryURL: directory)
+        let downloader = ControlledMobileImageDownloader(cache: cache, imageData: try makePNG())
+        let fast = "https://example.com/fast.png"
+        let retained = "https://example.com/retained.png"
+        let removed = "https://example.com/removed.png"
+        let session = MobileDocumentSession(
+            document: MarkdownDocument(title: "Original", markdown: "![Fast](\(fast))\n\n![Keep](\(retained))\n\n![Remove](\(removed))"),
+            remoteImageCache: cache,
+            remoteImageDownloader: downloader,
+            pdfProvider: { _ in Data() }
+        )
+        let first = Task { await session.downloadAllRemoteImages() }
+        try await waitFor { await downloader.requestCount == 3 }
+        await downloader.complete(fast)
+        try await waitFor { session.remoteImageRevision == 1 }
+        XCTAssertEqual(session.downloadingRemoteImageSources, [retained, removed])
+
+        session.apply(MarkdownDocument(title: "Updated", markdown: "![Keep](\(retained))"))
+        XCTAssertEqual(session.downloadingRemoteImageSources, [retained])
+        let current = Task { await session.loadRemoteImagesIfAvailable() }
+        await downloader.complete(removed, fail: true)
+        await downloader.complete(retained)
+        await current.value
+        await first.value
+        XCTAssertEqual(session.remoteImageRevision, 2)
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+        XCTAssertNil(session.errorMessage)
+        let requests = await downloader.requestCount
+        XCTAssertEqual(requests, 3)
+    }
+
+    func testTurningAutomaticDownloadsOffKeepsManualRetryAvailable() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = RemoteImageCache(directoryURL: directory)
+        let downloader = ControlledMobileImageDownloader(cache: cache, imageData: try makePNG())
+        let automatic = "https://example.com/automatic.png"
+        let manual = "https://example.com/manual.png"
+        let session = MobileDocumentSession(
+            document: MarkdownDocument(title: "Images", markdown: "![Auto](\(automatic))\n\n![Manual](\(manual))"),
+            remoteImageCache: cache,
+            remoteImageDownloader: downloader,
+            pdfProvider: { _ in Data() }
+        )
+
+        await session.loadRemoteImagesIfAvailable(automaticallyDownload: false)
+        let initialRequests = await downloader.requestCount
+        XCTAssertEqual(initialRequests, 0)
+        let explicit = Task { await session.downloadRemoteImage(source: manual) }
+        try await waitFor { await downloader.requestCount == 1 }
+        let auto = Task { await session.loadRemoteImagesIfAvailable() }
+        try await waitFor { await downloader.requestCount == 2 }
+        await session.loadRemoteImagesIfAvailable(automaticallyDownload: false)
+        XCTAssertEqual(session.downloadingRemoteImageSources, [manual])
+        await downloader.complete(automatic, fail: true)
+        await downloader.complete(manual)
+        await auto.value
+        await explicit.value
+        XCTAssertNotNil(cache.cachedFileURL(for: manual))
+        XCTAssertEqual(session.remoteImageRevision, 1)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testPendingPDFRequestRetriesAfterSuccessiveImagesArrive() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = RemoteImageCache(directoryURL: directory)
+        let downloader = ControlledMobileImageDownloader(cache: cache, imageData: try makePNG())
+        let one = "https://example.com/one.png"
+        let two = "https://example.com/two.png"
+        var calls = 0
+        let session = MobileDocumentSession(
+            document: MarkdownDocument(title: "Example", markdown: "![One](\(one))\n\n![Two](\(two))"),
+            remoteImageCache: cache,
+            remoteImageDownloader: downloader,
+            pdfProvider: { _ in
+                calls += 1
+                if calls < 3 { try await Task.sleep(for: .seconds(30)) }
+                return Data("Updated PDF".utf8)
+            }
+        )
+        let waiting = Task { try await session.pdfData() }
+        try await waitFor { calls == 1 }
+        let images = Task { await session.loadRemoteImagesIfAvailable() }
+        try await waitFor { await downloader.requestCount == 2 }
+        await downloader.complete(one)
+        try await waitFor { calls == 2 }
+        await downloader.complete(two)
+        await images.value
+        let result = try await waiting.value
+        XCTAssertEqual(result, Data("Updated PDF".utf8))
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(session.pdfState, .ready)
+    }
+
+    func testRemovedThenReintroducedImageDoesNotAcceptStaleDownloadResult() async throws {
+        let directory = try makeFixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = RemoteImageCache(directoryURL: directory)
+        let downloader = ControlledMobileImageDownloader(cache: cache, imageData: try makePNG())
+        let source = "https://example.com/sample.png"
+        let markdown = "![Sample](\(source))"
+        let session = MobileDocumentSession(
+            document: MarkdownDocument(title: "Original", markdown: markdown),
+            remoteImageCache: cache,
+            remoteImageDownloader: downloader,
+            pdfProvider: { _ in Data() }
+        )
+        let old = Task { await session.downloadRemoteImage(source: source) }
+        try await waitFor { await downloader.requestCount == 1 }
+        session.apply(MarkdownDocument(title: "Other", markdown: "Other text"))
+        session.apply(MarkdownDocument(title: "Current", markdown: markdown))
+        let current = Task { await session.downloadRemoteImage(source: source) }
+        try await waitFor { await downloader.requestCount == 2 }
+
+        await downloader.complete(source, fail: true)
+        await old.value
+        XCTAssertEqual(session.downloadingRemoteImageSources, [source])
+        XCTAssertEqual(session.remoteImageRevision, 0)
+        XCTAssertNil(session.errorMessage)
+
+        await downloader.complete(source)
+        await current.value
+        XCTAssertTrue(session.downloadingRemoteImageSources.isEmpty)
+        XCTAssertEqual(session.remoteImageRevision, 1)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    private func makeFixtureDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MobileOpenFiles-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func waitFor(_ condition: @MainActor () async -> Bool) async throws {
+        for _ in 0..<200 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        throw TestError.failed
+    }
+
     private func makePNG() throws -> Data {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 18, height: 12)).image { context in
             UIColor.systemPink.setFill()
@@ -326,6 +538,32 @@ private enum MobileRemoteImageTestError: LocalizedError {
     case failed
 
     var errorDescription: String? { "Test remote image failure." }
+}
+
+private actor ControlledMobileImageDownloader: RemoteImageDownloading {
+    let cache: RemoteImageCache
+    let imageData: Data
+    private var waiters: [String: [CheckedContinuation<Bool, Never>]] = [:]
+    private(set) var requestCount = 0
+
+    init(cache: RemoteImageCache, imageData: Data) {
+        self.cache = cache
+        self.imageData = imageData
+    }
+
+    func download(source: String) async throws -> URL {
+        requestCount += 1
+        let fail = await withCheckedContinuation { waiters[source, default: []].append($0) }
+        if fail { throw MobileRemoteImageTestError.failed }
+        try Task.checkCancellation()
+        return try cache.store(imageData, for: source)
+    }
+
+    func complete(_ source: String, fail: Bool = false) {
+        guard let waiter = waiters[source]?.first else { return }
+        waiters[source]?.removeFirst()
+        waiter.resume(returning: fail)
+    }
 }
 
 private actor MobileTestRemoteImageDownloader: RemoteImageDownloading {

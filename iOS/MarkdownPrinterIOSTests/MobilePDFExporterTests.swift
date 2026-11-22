@@ -528,6 +528,215 @@ final class MobilePDFExporterTests: XCTestCase {
         try data.write(to: documentsURL.appendingPathComponent("mobile-showcase.pdf"), options: .atomic)
     }
 
+    func testExportedHeadingOutlineIsNestedAndNavigatesToLaterPages() async throws {
+        let prose = String(repeating: "An ordinary line of body text.\n\n", count: 80)
+        let document = MarkdownDocument(title: "Boundaries", markdown: """
+        # Specimen
+
+        ## *Details*
+
+        #### Deep section
+
+        \(prose)
+        ## Appendix
+        """)
+        let pdf = try await makePDF(document)
+        let root = try XCTUnwrap(pdf.outlineRoot)
+        XCTAssertEqual(root.numberOfChildren, 1)
+        let top = try XCTUnwrap(root.child(at: 0))
+        XCTAssertEqual(top.label, "Specimen")
+        XCTAssertEqual(top.numberOfChildren, 2)
+        let details = try XCTUnwrap(top.child(at: 0))
+        XCTAssertEqual(details.label, "Details")
+        XCTAssertEqual(details.child(at: 0)?.label, "Deep section")
+        let appendix = try XCTUnwrap(top.child(at: 1))
+        XCTAssertEqual(appendix.label, "Appendix")
+        let page = try XCTUnwrap(appendix.destination?.page)
+        XCTAssertGreaterThan(pdf.index(for: page), 0)
+        let heading = try XCTUnwrap(pdf.findString("Appendix", withOptions: []).first).bounds(for: page)
+        XCTAssertEqual(try XCTUnwrap(appendix.destination).point.y, heading.maxY, accuracy: 16)
+    }
+
+    func testFootnoteDefinitionLinksBackToFirstReferenceAcrossPages() async throws {
+        let filler = String(repeating: "A separate paragraph.\n\n", count: 60)
+        let document = MarkdownDocument(title: "References", markdown: """
+        # Alpha
+
+        Here is the earliest reference[^same].
+
+        \(filler)
+        Here is a repeated reference[^same].
+
+        [^same]: This is the explanation.
+        """)
+        let pdf = try await makePDF(document)
+        let source = try XCTUnwrap(pdf.page(at: 0))
+        let target = try XCTUnwrap(pdf.findString("This is the explanation.", withOptions: []).first?.pages.first)
+        XCTAssertFalse(source === target)
+        func targets(on page: PDFPage) -> [PDFPage] {
+            page.annotations.compactMap { ($0.action as? PDFActionGoTo)?.destination.page ?? $0.destination?.page }
+        }
+        XCTAssertTrue(targets(on: source).contains { $0 === target })
+        XCTAssertTrue(targets(on: target).contains { $0 === source })
+    }
+
+    func testPageBreakKeepsTableHeaderWithFirstDataRow() async throws {
+        let document = MarkdownDocument(title: "Table opening", markdown: """
+        Alpha filler.
+
+        Beta filler.
+
+        Gamma filler.
+
+        Delta filler.
+
+        | Column label | Heading |
+        | --- | --- |
+        | Opening data | Second cell |
+        | Next data | More content |
+        """)
+        for height: CGFloat in [77, 87, 97, 107, 117] {
+            let config = MobilePDFConfiguration(
+                pageSize: CGSize(width: 300, height: height),
+                margins: UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+            )
+            let pdf = try await makePDF(document, configuration: config)
+            let header = try XCTUnwrap(pdf.findString("Column label", withOptions: []).first?.pages.first)
+            let opening = try XCTUnwrap(pdf.findString("Opening data", withOptions: []).first?.pages.first)
+            XCTAssertEqual(pdf.index(for: header), pdf.index(for: opening), "Page height \(height)")
+            XCTAssertTrue(pdfText(pdf).contains("Next data"))
+        }
+    }
+
+    func testTableImagesAndShortCaptionFitTogetherOnFreshPage() async throws {
+        let imageURL = directory.appendingPathComponent("specimen.png")
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 84, height: 1000), format: format).image { context in
+            UIColor.systemPurple.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 84, height: 1000))
+        }
+        try XCTUnwrap(image.pngData()).write(to: imageURL)
+        let document = MarkdownDocument(sourceURL: directory.appendingPathComponent("sheet.md"), title: "Figure", markdown: """
+        A lead-in paragraph.
+
+        Another introductory statement.
+
+        | Identifier | Specimen |
+        | --- | --- |
+        | Figure identifier | ![Purple rectangle](specimen.png) |
+        | *Caption marker* | *Frame detail.* |
+        | Next record | Trailing text |
+        """)
+        let config = MobilePDFConfiguration(
+            pageSize: CGSize(width: 280, height: 225),
+            margins: UIEdgeInsets(top: 15, left: 15, bottom: 15, right: 15)
+        )
+        let rendered = try MobilePrintRenderer(configuration: config).render(document: document)
+        let fullRange = NSRange(location: 0, length: rendered.length)
+        var attachments: [NSTextAttachment] = []
+        rendered.enumerateAttribute(.attachment, in: fullRange) { value, _, _ in
+            if let attachment = value as? NSTextAttachment { attachments.append(attachment) }
+        }
+        let attachment = try XCTUnwrap(attachments.first)
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertGreaterThan(attachment.bounds.height, 100)
+        XCTAssertLessThan(attachment.bounds.height, config.contentHeight)
+        XCTAssertEqual(attachment.bounds.width / attachment.bounds.height, 84.0 / 1000, accuracy: 0.001)
+
+        let pdf = try await makePDF(document, configuration: config, attachmentName: "Synthetic table pagination")
+        let identifier = try XCTUnwrap(pdf.findString("Figure identifier", withOptions: []).first?.pages.first)
+        let caption = try XCTUnwrap(pdf.findString("Caption marker", withOptions: []).first?.pages.first)
+        let heading = try XCTUnwrap(pdf.findString("Identifier", withOptions: [.caseInsensitive]).first?.pages.first)
+        XCTAssertEqual(pdf.index(for: heading), pdf.index(for: identifier))
+        XCTAssertEqual(pdf.index(for: identifier), pdf.index(for: caption))
+        XCTAssertTrue(pdfText(pdf).contains("Next record"))
+        for index in 0..<pdf.pageCount {
+            let page = try XCTUnwrap(pdf.page(at: index))
+            let body = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertNotEqual(body, String(index + 1), "Unexpected page with only its page number")
+            XCTAssertFalse(body.isEmpty, "Unexpected blank page")
+        }
+    }
+
+    func testMixedTableCellRetainsTextAndFitsImageWithinItsColumn() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 60), format: format).image { context in
+            UIColor.systemGreen.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 600, height: 60))
+        }
+        try XCTUnwrap(image.pngData()).write(to: directory.appendingPathComponent("profile.png"))
+        let document = MarkdownDocument(sourceURL: directory.appendingPathComponent("mixed.md"), title: "Mixed", markdown: """
+        | Specimen | Second field |
+        | --- | --- |
+        | Before ![Marker](profile.png) After | Neighbor |
+        """)
+        let config = MobilePDFConfiguration(
+            pageSize: CGSize(width: 230, height: 190),
+            margins: UIEdgeInsets(top: 24, left: 24, bottom: 24, right: 24)
+        )
+        let rendered = try MobilePrintRenderer(configuration: config).render(document: document)
+        let full = NSRange(location: 0, length: rendered.length)
+        var checkedAttachment = false
+        rendered.enumerateAttribute(.attachment, in: full) { value, range, _ in
+            guard let attachment = value as? NSTextAttachment else { return }
+            let row = rendered.attribute(.mobileTableRow, at: range.location, effectiveRange: nil) as? MobileTableRowDecoration
+            XCTAssertLessThanOrEqual(attachment.bounds.width, (row?.columnWidths.first ?? 0) - 8 + 0.1)
+            XCTAssertEqual(attachment.bounds.width / attachment.bounds.height, 10, accuracy: 0.01)
+            checkedAttachment = true
+        }
+        XCTAssertTrue(checkedAttachment)
+        let pdf = try await makePDF(document, configuration: config)
+        for text in ["Before", "After", "Neighbor"] {
+            XCTAssertFalse(pdf.findString(text, withOptions: []).isEmpty)
+        }
+    }
+
+    func testPageTopTableOpeningTakesPriorityOverOverlappingCaption() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 1000), format: format).image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 80, height: 1000))
+        }
+        try XCTUnwrap(image.pngData()).write(to: directory.appendingPathComponent("column.png"))
+        let document = MarkdownDocument(sourceURL: directory.appendingPathComponent("sheet.md"), title: "Overlapping groups", markdown: """
+        | Opening keyword<br>Classification<br>Identification | Measurement |
+        | --- | --- |
+        | Figure keyword | ![Blue rectangle](column.png) |
+        | Caption keyword<br>Detail<br>Context<br>Reference |  |
+        """)
+        let config = MobilePDFConfiguration(
+            pageSize: CGSize(width: 280, height: 245),
+            margins: UIEdgeInsets(top: 15, left: 15, bottom: 15, right: 15)
+        )
+        let pdf = try await makePDF(document, configuration: config)
+        let heading = try XCTUnwrap(pdf.findString("Opening keyword", withOptions: []).first?.pages.first)
+        let figure = try XCTUnwrap(pdf.findString("Figure keyword", withOptions: []).first?.pages.first)
+        let captionEnd = try XCTUnwrap(pdf.findString("Reference", withOptions: []).first?.pages.first)
+        XCTAssertEqual(pdf.index(for: heading), 0)
+        XCTAssertEqual(pdf.index(for: figure), 0)
+        XCTAssertGreaterThan(pdf.index(for: captionEnd), pdf.index(for: figure))
+    }
+
+    private func makePDF(
+        _ document: MarkdownDocument,
+        configuration: MobilePDFConfiguration = .letter,
+        attachmentName: String? = nil
+    ) async throws -> PDFDocument {
+        let data = try await MobilePDFExporter(configuration: configuration).pdfData(for: document)
+        if let attachmentName {
+            let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "com.adobe.pdf")
+            attachment.name = attachmentName
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        let file = directory.appendingPathComponent("\(UUID().uuidString).pdf")
+        try data.write(to: file)
+        return try XCTUnwrap(PDFDocument(url: file))
+    }
+
     private func pdfText(_ document: PDFDocument) -> String {
         (0..<document.pageCount).compactMap { document.page(at: $0)?.string }.joined(separator: "\n")
     }

@@ -3,6 +3,11 @@ import MarkdownPrinterMobileSupport
 import SwiftUI
 import UIKit
 
+private struct RemoteImageLoadingRevision: Equatable {
+    let documentRevision: UInt64
+    let automaticallyDownload: Bool
+}
+
 private struct SectionNavigationRevision: Equatable {
     let documentRevision: UInt64
     let requestID: UUID?
@@ -14,6 +19,8 @@ struct MarkdownViewerView: View {
     var onClose: (() -> Void)? = nil
     var onNavigateBack: (() -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(MobileDocumentSession.automaticRemoteImageDownloadsKey)
+    private var automaticallyDownloadRemoteImages = true
     @Environment(\.mobileDocumentWindow) private var documentWindow
     @StateObject private var pdfPresenter = MobilePDFPresentationController()
     @State private var visibleBlock: String?
@@ -165,12 +172,26 @@ struct MarkdownViewerView: View {
             if options != restoredSearchOptions { resetSearchSelection() }
             restoredSearchOptions = nil
         }
-        .onChange(of: scenePhase) { _, phase in
-            guard phase == .active else { return }
-            Task { await session.refreshIfChanged() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            await session.monitorOpenFiles()
         }
-        .task(id: session.documentRevision) {
-            await session.loadRemoteImagesIfAvailable()
+        .task(id: RemoteImageLoadingRevision(
+            documentRevision: session.documentRevision,
+            automaticallyDownload: automaticallyDownloadRemoteImages
+        )) {
+            await session.loadRemoteImagesIfAvailable(automaticallyDownload: automaticallyDownloadRemoteImages)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if session.sourceTemporarilyUnavailable {
+                Label("Source unavailable. Showing the last opened version.", systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                    .accessibilityIdentifier("source-recovery-banner")
+            }
         }
         .sheet(isPresented: $showingShare, onDismiss: cleanUpSharedFile) {
             if isUITesting {

@@ -361,6 +361,39 @@ final class MarkdownPrinterIOSUITests: XCTestCase {
         XCTAssertTrue(code.waitForExistence(timeout: 3))
     }
 
+    func testWrappedTableReaderKeepsCellsAlignedAndScrollsToLinks() {
+        app.terminate()
+        app.launchArguments = ["-ui-testing", "-ui-testing-table-grid"]
+        app.launch()
+
+        let short = app.descendants(matching: .any)["markdown-table-1-0"].firstMatch
+        let wrapped = app.descendants(matching: .any)["markdown-table-1-1"].firstMatch
+        let next = app.descendants(matching: .any)["markdown-table-2-0"].firstMatch
+        XCTAssertTrue(short.waitForExistence(timeout: 8))
+        XCTAssertTrue(wrapped.exists)
+        XCTAssertTrue(next.exists)
+        XCTAssertEqual(short.frame.minY, wrapped.frame.minY, accuracy: 2)
+        XCTAssertGreaterThan(next.frame.minY - short.frame.minY, 45)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Second line")).firstMatch.exists)
+
+        let table = XCTAttachment(screenshot: readerScreenshot())
+        table.name = "Continuous grid with mixed-height cells"
+        table.lifetime = .keepAlways
+        add(table)
+
+        let link = app.links["Jump to detail"].firstMatch
+        let frame = app.frame
+        let rowY = (short.frame.midY - frame.minY) / frame.height
+        let swipeStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: rowY))
+        let swipeEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: rowY))
+        for _ in 0..<5 where !link.isHittable {
+            swipeStart.press(forDuration: 0.05, thenDragTo: swipeEnd)
+        }
+        XCTAssertTrue(link.isHittable)
+        link.tap()
+        XCTAssertTrue(app.links["Back to table"].waitForExistence(timeout: 3))
+    }
+
     func testRemoteImageDisplaysAutomaticallyWhenAvailable() {
         let loadedImage = app.images["Network artwork"]
         for _ in 0..<8 where !loadedImage.isHittable {

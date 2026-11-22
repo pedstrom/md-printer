@@ -461,6 +461,8 @@ private struct MobileMarkdownImageView: View {
 private struct MobileMarkdownTableView: View {
     @State private var availableWidth: CGFloat = 0
     @ScaledMetric(relativeTo: .subheadline) private var minimumCellWidth: CGFloat = 142
+    private let horizontalCellPadding: CGFloat = 9
+    private let ruleWidth: CGFloat = 0.5
     let headers: [[InlineNode]]
     let alignments: [TableAlignment]
     let rows: [[[InlineNode]]]
@@ -475,11 +477,12 @@ private struct MobileMarkdownTableView: View {
     var body: some View {
         let allRows = [headers] + rows
         let columnCount = max(1, allRows.map(\.count).max() ?? 1)
-        let cellWidth = max(minimumCellWidth, (availableWidth / CGFloat(columnCount)) - 18)
+        let paddingWidth = 2 * horizontalCellPadding
+        let columnWidth = max(minimumCellWidth + paddingWidth, (availableWidth - ruleWidth) / CGFloat(columnCount))
         ScrollView(.horizontal) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            VStack(spacing: 0) {
                 ForEach(Array(allRows.enumerated()), id: \.offset) { rowIndex, row in
-                    GridRow {
+                    MobileTableRowLayout(columnWidth: columnWidth) {
                         ForEach(0..<columnCount, id: \.self) { column in
                             MobileTableCellContentView(
                                 nodes: column < row.count ? row[column] : [],
@@ -492,18 +495,26 @@ private struct MobileMarkdownTableView: View {
                                 onDownloadRemoteImage: onDownloadRemoteImage,
                                 onDownloadAllRemoteImages: onDownloadAllRemoteImages
                             )
-                            .frame(width: cellWidth, alignment: alignment(at: column))
-                            .padding(.horizontal, 9)
+                            .frame(width: columnWidth - paddingWidth, alignment: alignment(at: column))
+                            .padding(.horizontal, horizontalCellPadding)
                             .padding(.vertical, 8)
-                            .background(rowIndex == 0 ? Color.secondary.opacity(0.13) : Color.clear)
-                            .overlay {
-                                Rectangle().stroke(Color.secondary.opacity(0.28), lineWidth: 0.5)
-                            }
+                            .frame(maxHeight: .infinity, alignment: .top)
                             .accessibilityIdentifier("markdown-table-\(rowIndex)-\(column)")
                         }
                     }
+                    .background(rowIndex == 0 ? Color.secondary.opacity(0.13) : Color.clear)
+                    .overlay {
+                        MobileTableRowRules(
+                            columnCount: columnCount,
+                            drawsTopEdge: rowIndex == 0
+                        )
+                        .stroke(Color.secondary.opacity(0.28), lineWidth: ruleWidth)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
                 }
             }
+            .padding(ruleWidth / 2)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
     }
@@ -515,6 +526,54 @@ private struct MobileMarkdownTableView: View {
         case .center: return .center
         case .trailing: return .trailing
         }
+    }
+}
+
+/// Measure wrapped content without a height constraint, then give all cells
+/// in the row the same bounds. The row, not the individual labels, owns the rules.
+private struct MobileTableRowLayout: Layout {
+    let columnWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let cellProposal = ProposedViewSize(width: columnWidth, height: nil)
+        return CGSize(
+            width: CGFloat(subviews.count) * columnWidth,
+            height: subviews.map { $0.sizeThatFits(cellProposal).height }.max() ?? 0
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let cellProposal = ProposedViewSize(width: columnWidth, height: bounds.height)
+        for (column, subview) in subviews.enumerated() {
+            subview.place(
+                at: CGPoint(x: bounds.minX + CGFloat(column) * columnWidth, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: cellProposal
+            )
+        }
+    }
+}
+
+private struct MobileTableRowRules: Shape {
+    let columnCount: Int
+    let drawsTopEdge: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let width = rect.width / CGFloat(columnCount)
+        for column in 0...columnCount {
+            let x = rect.minX + CGFloat(column) * width
+            path.move(to: CGPoint(x: x, y: rect.minY))
+            path.addLine(to: CGPoint(x: x, y: rect.maxY))
+        }
+
+        if drawsTopEdge {
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        }
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        return path
     }
 }
 

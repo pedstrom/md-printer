@@ -38,22 +38,13 @@ public struct MobileImageResolver: Sendable {
             }
             return .local(cachedURL)
         }
-        let decoded = source.removingPercentEncoding ?? source
-        if let candidate = URL(string: decoded),
-           let scheme = candidate.scheme?.lowercased(),
-           scheme != "file" {
-            return .placeholder(.remote)
+        guard let url = Self.localURL(for: source, relativeTo: baseURL) else {
+            if let scheme = URL(string: source.removingPercentEncoding ?? source)?.scheme,
+               scheme.lowercased() != "file" {
+                return .placeholder(.remote)
+            }
+            return .placeholder(.missing)
         }
-
-        let url: URL?
-        if let candidate = URL(string: decoded), candidate.isFileURL {
-            url = candidate
-        } else if let baseURL {
-            url = URL(fileURLWithPath: decoded, relativeTo: baseURL).standardizedFileURL
-        } else {
-            url = nil
-        }
-        guard let url else { return .placeholder(.missing) }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .placeholder(.missing)
         }
@@ -62,6 +53,58 @@ public struct MobileImageResolver: Sendable {
         }
         guard UIImage(data: data) != nil else { return .placeholder(.corrupt) }
         return .local(url)
+    }
+
+    static func localURL(for source: String, relativeTo baseURL: URL?) -> URL? {
+        let decoded = source.removingPercentEncoding ?? source
+        if let candidate = URL(string: decoded), let scheme = candidate.scheme?.lowercased() {
+            return scheme == "file" ? candidate.standardizedFileURL : nil
+        }
+        guard let baseURL else { return nil }
+        return URL(fileURLWithPath: decoded, relativeTo: baseURL).standardizedFileURL
+    }
+
+    static func localURLs(in document: MarkdownDocument) -> Set<URL> {
+        let baseURL = document.sourceURL?.deletingLastPathComponent()
+        var urls = Set<URL>()
+        func collect(_ source: String) {
+            if let url = localURL(for: source, relativeTo: baseURL) { urls.insert(url) }
+        }
+        func collectHTML(_ source: String) {
+            if let image = HTMLImageReference(html: source) { collect(image.source) }
+        }
+        func visitNodes(_ nodes: [InlineNode]) {
+            for node in nodes {
+                switch node {
+                case let .image(_, source, _): collect(source)
+                case let .rawHTML(source): collectHTML(source)
+                case let .emphasis(children), let .strong(children), let .underline(children),
+                     let .strikethrough(children), let .link(children, _, _):
+                    visitNodes(children)
+                case .text, .code, .footnoteReference, .softBreak, .hardBreak:
+                    break
+                }
+            }
+        }
+        func visitBlocks(_ blocks: [MarkdownBlock]) {
+            for block in blocks {
+                switch block {
+                case let .heading(_, nodes), let .paragraph(nodes), let .footnoteDefinition(_, nodes):
+                    visitNodes(nodes)
+                case let .blockquote(children): visitBlocks(children)
+                case let .list(items, _, _, _):
+                    for item in items { visitBlocks(item.blocks) }
+                case let .rawHTML(source): collectHTML(source)
+                case let .table(headers, _, rows):
+                    for cell in headers { visitNodes(cell) }
+                    for row in rows { for cell in row { visitNodes(cell) } }
+                case .codeBlock, .thematicBreak:
+                    break
+                }
+            }
+        }
+        visitBlocks(document.blocks)
+        return urls
     }
 }
 #endif

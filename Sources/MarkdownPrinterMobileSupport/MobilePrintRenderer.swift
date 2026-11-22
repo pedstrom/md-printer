@@ -8,6 +8,10 @@ extension NSAttributedString.Key {
     static let mobileQuote = NSAttributedString.Key("MarkdownPrinterMobileQuote")
     static let mobileThematicBreak = NSAttributedString.Key("MarkdownPrinterMobileThematicBreak")
     static let mobileFootnoteReference = NSAttributedString.Key("MarkdownPrinterMobileFootnoteReference")
+    static let mobileTableOpening = NSAttributedString.Key("MarkdownPrinterMobileTableOpening")
+    static let mobileFigureGroup = NSAttributedString.Key("MarkdownPrinterMobileFigureGroup")
+    static let mobileHeadingLevel = NSAttributedString.Key("MarkdownPrinterMobileHeadingLevel")
+    static let mobileHeadingTitle = NSAttributedString.Key("MarkdownPrinterMobileHeadingTitle")
     static let mobileFootnoteDefinition = NSAttributedString.Key("MarkdownPrinterMobileFootnoteDefinition")
 }
 
@@ -24,7 +28,9 @@ final class MobilePrintRenderer {
     func render(document: MarkdownDocument) throws -> NSAttributedString {
         let presentation = presenter.prepare(document: document)
         let result = NSMutableAttributedString(string: "")
+        var renderedBlocks: [NSRange] = []
         for (index, block) in presentation.blocks.enumerated() {
+            let blockStart = result.length
             try Task.checkCancellation()
             append(
                 block.block,
@@ -36,9 +42,19 @@ final class MobilePrintRenderer {
                !result.string.hasSuffix("\n") {
                 result.append(NSAttributedString(string: "\n"))
             }
+            renderedBlocks.append(NSRange(location: blockStart, length: result.length - blockStart))
+        }
+        for index in renderedBlocks.indices.dropLast() {
+            let figure = renderedBlocks[index]
+            let caption = renderedBlocks[index + 1]
+            guard isStandaloneImage(presentation.blocks[index].block),
+                  isCaption(presentation.blocks[index + 1].block),
+                  containsAttachment(result, in: figure), caption.length > 0 else { continue }
+            markGroup(.mobileFigureGroup, from: figure, through: caption, in: result)
         }
 
         if !presentation.footnotes.isEmpty {
+            var noteNumbers: [(label: String, range: NSRange)] = []
             if !result.string.hasSuffix("\n\n") {
                 result.append(NSAttributedString(string: result.string.hasSuffix("\n") ? "\n" : "\n\n"))
             }
@@ -53,6 +69,7 @@ final class MobilePrintRenderer {
                     string: "\(footnote.number). ",
                     attributes: attributes(font: font(.regular, size: 8), paragraph: footnoteParagraph())
                 )
+                noteNumbers.append((footnote.label, NSRange(location: result.length, length: line.length - 1)))
                 line.append(
                     inline(
                         footnote.content,
@@ -69,6 +86,22 @@ final class MobilePrintRenderer {
                 )
                 result.append(line)
             }
+            var referencedLabels = Set<String>()
+            result.enumerateAttribute(.mobileFootnoteReference, in: result.fullRange) { value, _, _ in
+                if let label = value as? String { referencedLabels.insert(label) }
+            }
+            for (label, range) in noteNumbers where referencedLabels.contains(label) {
+                result.addAttributes([
+                    .link: MobileFootnoteLink.url(for: .reference(label)),
+                    .foregroundColor: UIColor.systemBlue
+                ], range: range)
+            }
+        }
+        // A table's spacer separates it from the next block. At EOF it has
+        // nothing to separate and can otherwise create a blank last page.
+        if let last = presentation.blocks.last, case .table = last.block, presentation.footnotes.isEmpty,
+           result.string.hasSuffix("\n\n") {
+            result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
         }
         MarkdownSectionCatalog(blocks: document.blocks).annotate(result, sourceURL: document.sourceURL)
         return result
@@ -100,7 +133,8 @@ final class MobilePrintRenderer {
             )
             result.append(line)
             result.append(NSAttributedString(string: "\n"))
-            result.addAttribute(.markdownSectionAnchor, value: UUID().uuidString, range: NSRange(location: result.length - line.length - 1, length: line.length + 1))
+            markHeading(level, content: content, in: result,
+                        range: NSRange(location: result.length - line.length - 1, length: line.length + 1))
         case let .paragraph(content):
             let line = inline(
                 content,
@@ -222,10 +256,10 @@ final class MobilePrintRenderer {
         footnoteNumbers: [String: Int]
     ) -> NSAttributedString {
         switch block {
-        case let .heading(_, content):
+        case let .heading(level, content):
             let rendered = inline(content, font: font(.regular, size: configuration.bodyFontSize), baseURL: baseURL, footnoteNumbers: footnoteNumbers)
             if rendered.length == 0 { rendered.append(NSAttributedString(string: "\n")) }
-            rendered.addAttribute(.markdownSectionAnchor, value: UUID().uuidString, range: rendered.fullRange)
+            markHeading(level, content: content, in: rendered, range: rendered.fullRange)
             return rendered
         case let .paragraph(content), let .footnoteDefinition(_, content):
             return inline(
@@ -317,6 +351,7 @@ final class MobilePrintRenderer {
             }
             return NSTextTab(textAlignment: textAlignment(for: alignment), location: location)
         }
+        var renderedRows: [(range: NSRange, lineCount: Int, hasImage: Bool)] = []
         for (rowIndex, row) in allRows.enumerated() {
             let cells = (0..<columnCount).map { column -> [NSAttributedString] in
                 let cell = column < row.count ? row[column] : []
@@ -327,6 +362,7 @@ final class MobilePrintRenderer {
                     footnoteNumbers: footnoteNumbers,
                     maximumImageWidth: columnWidths[column] - 8
                 )
+                separateCellImages(rendered)
                 return wrappedLines(in: rendered, width: columnWidths[column] - 8)
             }
             let style = paragraph(
@@ -348,16 +384,97 @@ final class MobilePrintRenderer {
                 line.addAttribute(.paragraphStyle, value: style, range: line.fullRange)
                 result.append(line)
             }
+            let renderedRange = NSRange(location: rowStart, length: result.length - rowStart)
+            renderedRows.append((renderedRange, visualLineCount, containsAttachment(result, in: renderedRange)))
             result.addAttribute(
                 .mobileTableRow,
                 value: MobileTableRowDecoration(
                     columnWidths: columnWidths,
                     isHeader: rowIndex == 0
                 ),
-                range: NSRange(location: rowStart, length: result.length - rowStart)
+                range: renderedRange
             )
         }
+        if renderedRows.count > 1 {
+            markGroup(.mobileTableOpening, from: renderedRows[0].range, through: renderedRows[1].range, in: result)
+        }
+        for index in renderedRows.indices.dropLast() {
+            let figure = renderedRows[index]
+            let caption = renderedRows[index + 1]
+            guard figure.hasImage, !caption.hasImage,
+                  caption.lineCount <= (isItalicCaptionRow(allRows[index + 1]) ? 8 : 4) else { continue }
+            markGroup(.mobileFigureGroup, from: figure.range, through: caption.range, in: result)
+        }
         result.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph(spacingAfter: 2)]))
+    }
+
+    private func markHeading(_ level: Int, content: [InlineNode], in output: NSMutableAttributedString, range: NSRange) {
+        let title = plainText(from: content).trimmingCharacters(in: .whitespacesAndNewlines)
+        output.addAttributes([
+            .markdownSectionAnchor: UUID().uuidString,
+            .mobileHeadingLevel: level,
+            .mobileHeadingTitle: title
+        ], range: range)
+    }
+
+    private func markGroup(_ key: NSAttributedString.Key, from first: NSRange, through last: NSRange,
+                           in output: NSMutableAttributedString) {
+        output.addAttribute(key, value: first.location, range: NSUnionRange(first, last))
+    }
+
+    private func containsAttachment(_ value: NSAttributedString, in range: NSRange) -> Bool {
+        var found = false
+        value.enumerateAttribute(.attachment, in: range) { attachment, _, stop in
+            if attachment != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        return found
+    }
+
+    private func isStandaloneImage(_ block: MarkdownBlock) -> Bool {
+        switch block {
+        case let .paragraph(nodes):
+            guard nodes.count == 1, let node = nodes.first else { return false }
+            switch node {
+            case .image: return true
+            case let .rawHTML(source): return HTMLImageReference(html: source) != nil
+            default: return false
+            }
+        case let .rawHTML(source):
+            return HTMLImageReference(html: source) != nil
+        default:
+            return false
+        }
+    }
+
+    private func isCaption(_ block: MarkdownBlock) -> Bool {
+        guard case let .paragraph(nodes) = block else { return false }
+        return isItalicCaptionRow([nodes])
+    }
+
+    private func isItalicCaptionRow(_ cells: [[InlineNode]]) -> Bool {
+        let visible = cells.flatMap { $0 }.filter {
+            !plainText(from: [$0]).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !visible.isEmpty && visible.allSatisfy { if case .emphasis = $0 { return true }; return false }
+    }
+
+    private func separateCellImages(_ cell: NSMutableAttributedString) {
+        var locations: [Int] = []
+        cell.enumerateAttribute(.attachment, in: cell.fullRange) { attachment, range, _ in
+            if attachment != nil { locations.append(range.location) }
+        }
+        for location in locations.reversed() {
+            let text = cell.string as NSString
+            if location + 1 < text.length, text.character(at: location + 1) != 10 {
+                cell.insert(NSAttributedString(string: "\n"), at: location + 1)
+            }
+            if location > 0, text.character(at: location - 1) != 10 {
+                cell.insert(NSAttributedString(string: "\n"), at: location)
+            }
+        }
     }
 
     private func tableColumnWidths(
@@ -592,8 +709,10 @@ final class MobilePrintRenderer {
                     font: font
                 )
             }
-            let maximumWidth = min(configuration.contentWidth, maximumWidth ?? .greatestFiniteMagnitude)
-            let scale = min(1, maximumWidth / max(1, image.size.width))
+            let maximumWidth = max(1, min(configuration.contentWidth, maximumWidth ?? .greatestFiniteMagnitude))
+            // Leave room for a table heading, a short caption, and TextKit's line metrics.
+            let maximumHeight = max(1, configuration.contentHeight - min(80, configuration.contentHeight * 0.30))
+            let scale = min(1, maximumWidth / max(1, image.size.width), maximumHeight / max(1, image.size.height))
             let attachment = NSTextAttachment()
             attachment.image = image
             attachment.bounds = CGRect(

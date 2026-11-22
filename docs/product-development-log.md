@@ -1,5 +1,13 @@
 # Product Development Log
 
+
+## 2026-11-22 — Improve iOS table rendering, PDF output, and document refresh
+
+- Draw reader table rules from the full measured row instead of each cell's content height. Keep wide tables scrollable and leave links interactive.
+- Improve mobile PDF page breaks for the first data row, images, and captions. Add heading bookmarks and footnote return links to the exported PDF.
+- Refresh open documents and their local images without discarding the last readable copy on a transient failure. Show successful remote images as they finish and let readers turn automatic downloading off without disabling manual download and retry.
+- Keep regression inputs synthetic and leave Mac rendering and mobile page setup unchanged.
+
 ## 2026-11-19 — Refresh embedded images in open Mac documents
 
 - Rebuild the preview and exports when a referenced local image appears, changes, or disappears, including images in nested folders and images replaced at the same path.

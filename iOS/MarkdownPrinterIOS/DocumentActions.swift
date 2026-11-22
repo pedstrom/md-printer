@@ -70,6 +70,8 @@ enum MarkdownPrinterAppInformation {
 struct MarkdownPrinterInformationView: View {
     var onDone: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(MobileDocumentSession.automaticRemoteImageDownloadsKey)
+    private var automaticallyDownloadRemoteImages = true
 
     init(onDone: (() -> Void)? = nil) {
         self.onDone = onDone
@@ -91,8 +93,14 @@ struct MarkdownPrinterInformationView: View {
                     Text("Use the bottom Find field to search the open document. The share icon beside the filename opens the system sheet for sending, saving, or printing the generated PDF.")
                 }
 
+                Section("Images") {
+                    Toggle("Automatically download remote images", isOn: $automaticallyDownloadRemoteImages)
+                        .accessibilityIdentifier("automatic-remote-image-downloads")
+                    Text("When off, tap a placeholder to download that image. Cached images remain available.")
+                }
+
                 Section("Privacy") {
-                    Text("Documents are processed on this device. Markdown Printer does not collect analytics, track you, or upload document contents. Secure remote images referenced by an open document load automatically and stay in the app cache.")
+                    Text("Documents are processed on this device. Markdown Printer does not collect analytics, track you, or upload document contents. Downloaded images stay in the app cache.")
                     Text("Folder permissions you grant are remembered only on this device so linked local files can open again.")
                     Link(destination: MarkdownPrinterAppInformation.privacyPolicyURL) {
                         Label("Privacy Policy", systemImage: "hand.raised")
