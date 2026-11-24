@@ -1,5 +1,10 @@
 # Product Development Log
 
+## 2026-11-24 — Keep table rows aligned in Changes
+
+- Match unchanged rows before comparing edits. A repeated first-column value no longer shifts the existing rows when a row is inserted or removed.
+- For edited rows with a repeated first-column value, look for matching content in the other cells. Keep a synthetic regression for insertions, removals, and an insertion alongside a genuine edit.
+
 
 ## 2026-11-22 — Improve iOS table rendering, PDF output, and document refresh
 

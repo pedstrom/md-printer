@@ -317,17 +317,57 @@ enum RevisionStructure {
             for index in oldRows[0].indices where !columns.contains(where: { $0.0 == index || $0.1 == index }) { columns.append((index, index)) }
         }
         columns.sort { $0.1 < $1.1 }
-        var rowPairs = [(0, 0)]
-        var used = Set<Int>([0])
-        for i in oldRows.indices.dropFirst() {
+        var oldRowForNew = [0: 0]
+        var pairedOld = Set<Int>([0])
+        func pair(_ i: Int, _ j: Int) {
+            oldRowForNew[j] = i
+            pairedOld.insert(i)
+        }
+        // Reserve unchanged rows before considering partial matches. A value
+        // such as a priority or state is often shared by many first cells.
+        if columns.count == oldRows[0].count, columns.count == newRows[0].count {
+            func signature(_ row: [Unit], in order: [Int]) -> [String] {
+                order.map { $0 < row.count ? row[$0].signature : "" }
+            }
+            let oldOrder = columns.map { $0.0 }, newOrder = columns.map { $0.1 }
+            var remaining = Dictionary(grouping: newRows.indices.dropFirst().reversed()) {
+                signature(newRows[$0], in: newOrder)
+            }
+            for i in oldRows.indices.dropFirst() {
+                let key = signature(oldRows[i], in: oldOrder)
+                if let j = remaining[key]?.popLast() { pair(i, j) }
+            }
+        }
+        let oldKeys = Dictionary(grouping: oldRows.indices.dropFirst()) { rowKey(oldRows[$0][0]) }
+        let newKeys = Dictionary(grouping: newRows.indices.dropFirst()) { rowKey(newRows[$0][0]) }
+        for i in oldRows.indices.dropFirst() where !pairedOld.contains(i) {
             let key = rowKey(oldRows[i][0])
-            if let j = newRows.indices.dropFirst().first(where: { !used.contains($0) && rowKey(newRows[$0][0]) == key }) {
-                rowPairs.append((i, j)); used.insert(j)
-            } else if key.rangeOfCharacter(from: .decimalDigits) == nil, oldRows.count == newRows.count, !used.contains(i) { rowPairs.append((i, i)); used.insert(i) }
+            let candidates = (newKeys[key] ?? []).filter { oldRowForNew[$0] == nil }
+            if oldKeys[key]?.count == 1, newKeys[key]?.count == 1, let j = candidates.first {
+                pair(i, j)
+            } else if !candidates.isEmpty {
+                // For a repeated key, require additional row content to agree
+                // rather than treating the first remaining row as an edit.
+                let scores = candidates.map { j in
+                    columns.filter { a, b in
+                        a > 0 && b > 0 && a < oldRows[i].count && b < newRows[j].count &&
+                            !oldRows[i][a].words.isEmpty && oldRows[i][a].signature == newRows[j][b].signature
+                    }.count
+                }
+                if let best = scores.max(), best > 0, scores.filter({ $0 == best }).count == 1,
+                   let at = scores.firstIndex(of: best) { pair(i, candidates[at]) }
+            }
+        }
+        // Preserve in-place replacements when rows have no repeated key, but
+        // never let a replacement claim a row reserved by an exact match.
+        for i in oldRows.indices.dropFirst() where !pairedOld.contains(i) && oldRows.count == newRows.count && oldRowForNew[i] == nil {
+            let oldKey = rowKey(oldRows[i][0]), newKey = rowKey(newRows[i][0])
+            if oldKeys[oldKey]?.count == 1, newKeys[newKey]?.count == 1,
+               oldKey.rangeOfCharacter(from: .decimalDigits) == nil { pair(i, i) }
         }
         var changedRows: [Group] = []
         for j in newRows.indices {
-            guard let i = rowPairs.first(where: { $0.1 == j })?.0 else {
+            guard let i = oldRowForNew[j] else {
                 append([], newRows[j], kind: "row", section: section, anchor: newRows[j][0].range.location, result: &changedRows); continue
             }
             var pairs: [Match] = []
@@ -341,7 +381,7 @@ enum RevisionStructure {
             }
             append(oldRows[i], newRows[j], kind: "row", section: section, anchor: newRows[j][0].range.location, result: &changedRows, pairs: pairs)
         }
-        for i in oldRows.indices where !rowPairs.contains(where: { $0.0 == i }) {
+        for i in oldRows.indices where !pairedOld.contains(i) {
             append(oldRows[i], [], kind: "row", section: section, anchor: NSMaxRange(new.units.last!.range), result: &changedRows)
         }
         // Keep table rows in current order, with old-only rows at their boundary.

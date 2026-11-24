@@ -111,6 +111,64 @@ final class RevisionStructureTests: XCTestCase {
         XCTAssertFalse(wording(row, earlier: true).contains("Exact"))
         XCTAssertEqual(wording(row, earlier: false), "Approved")
     }
+    func testRepeatedFirstColumnDoesNotShiftRowsInChanges() async throws {
+        let earlier = """
+        ## Equipment
+
+        | Priority | Item | Purpose | Duration |
+        |---|---|---|---|
+        | High | Calibrator | Align the sensor | 5 minutes |
+        | Medium | Thermometer | Record room temperature | 10 minutes |
+        | Medium | Gauge | Read line pressure | 15 minutes |
+        | Medium | Timer | Measure intervals | 20 minutes |
+        | Low | Tray | Hold samples | 25 minutes |
+        """
+        let newRow = "| Medium | Meter | Check current | 12 minutes |"
+        let inserted = earlier.replacingOccurrences(of: "| Medium | Thermometer", with: newRow + "\n| Medium | Thermometer")
+
+        for (old, new, kind) in [(earlier, inserted, RevisionReviewItem.Kind.added), (inserted, earlier, .removed)] {
+            let result = review(old, new)
+            XCTAssertEqual(result.reviewItems.map(\.kind), [kind])
+            let item = try XCTUnwrap(result.reviewItems.first)
+            XCTAssertEqual(item.structure, "row")
+            XCTAssertTrue((item.current ?? item.earlier)?.contains("Meter") == true)
+            XCTAssertFalse(result.reviewItems.contains { ($0.earlier ?? "").contains("Thermometer") || ($0.current ?? "").contains("Timer") })
+        }
+        // The native Changes pane and PDF navigation use the session's
+        // comparison snapshot, not just the core renderer's change ranges.
+        let suite = "RevisionTable-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let session = DocumentSession(pagePreferences: PagePreferences(defaults: defaults))
+        try session.apply(MarkdownDocument(title: "Current", markdown: inserted))
+        try await session.setOriginalSnapshot(OriginalDocumentSnapshot(document: MarkdownDocument(title: "Earlier", markdown: earlier)))
+        let snapshot = try XCTUnwrap(session.renderedSnapshot)
+        let controller = RevisionReviewController()
+        controller.update(snapshot)
+        XCTAssertEqual(controller.state.mode, .changes)
+        XCTAssertEqual(controller.items.map(\.kind), [.added])
+        let displayed = try XCTUnwrap(controller.items.first)
+        XCTAssertEqual(displayed.changeLabel, "Added table row")
+        XCTAssertNotNil(snapshot.reviewDestinations[displayed.id])
+        let container = PDFPreviewContainerView(frame: .zero)
+        defer { container.prepareForDismantling() }
+        container.updateReview(snapshot)
+        container.previewView.display(try XCTUnwrap(PDFDocument(data: snapshot.pdfData)), data: snapshot.pdfData, revision: snapshot.revision)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 800), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = container
+        container.layoutSubtreeIfNeeded()
+        let split = try XCTUnwrap(container.subviews.first as? NSSplitView)
+        let pane = try XCTUnwrap(split.subviews[0].subviews.compactMap { $0 as? RevisionChangesView }.first)
+        XCTAssertEqual(pane.outline.numberOfRows, 2, "One section with one added row")
+
+        let edited = inserted.replacingOccurrences(of: "Read line pressure", with: "Read tank pressure")
+        let items = review(earlier, edited).reviewItems
+        XCTAssertEqual(items.map(\.kind), [.added, .changed])
+        XCTAssertTrue(items.first?.current?.contains("Meter") == true)
+        XCTAssertTrue(items.last?.earlier?.contains("Gauge") == true)
+        XCTAssertTrue(items.last?.current?.contains("Gauge") == true)
+    }
+
     func testInsertedAndRemovedIdentifiedRowsStayIndependent() {
         let old = "| ID | Value |\n|---|---|\n| A1 | Stable |\n| B2 | Retired |"
         let new = "| ID | Value |\n|---|---|\n| A1 | Stable |\n| C3 | Added |"
