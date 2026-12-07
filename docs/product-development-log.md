@@ -1,5 +1,9 @@
 # Product Development Log
 
+## 2026-12-07 — Prepare Mac version 1.5.7
+
+- Bundle live embedded-image refresh, more accurate table-row comparisons, and native window refinements into Mac version 1.5.7, build 25. The mobile version and its distribution are unchanged.
+
 ## 2026-11-24 — Keep table rows aligned in Changes
 
 - Match unchanged rows before comparing edits. A repeated first-column value no longer shifts the existing rows when a row is inserted or removed.
